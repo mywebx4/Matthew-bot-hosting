@@ -18,6 +18,8 @@ const WORKER_RESERVE_MB = Number(process.env.WORKER_RESERVE_MB || 192);
 const MIN_BOT_HEAP_MB = Number(process.env.MIN_BOT_HEAP_MB || 128);
 const INSTALL_TIMEOUT_MS = Number(process.env.INSTALL_TIMEOUT_MS || 240000);
 const RESTART_DELAY_MS = 2000;
+const MAX_RAPID_CRASHES = 5;
+const RAPID_CRASH_WINDOW_MS = 15000;
 
 // Map<serverId, BotEntry>
 const runningBots = new Map();
@@ -29,24 +31,38 @@ const supabase =
 
 async function updateBotStatus(serverId, status, errorMessage = null) {
   if (!supabase) return;
+  const numericId = Number(serverId);
+  const idValue = Number.isSafeInteger(numericId) && numericId > 0 ? numericId : serverId;
+
   await supabase.from("bot_servers").upsert({
-    id: serverId,
+    id: idValue,
     status,
     error_message: errorMessage,
     updated_at: new Date().toISOString()
   });
 }
 
-async function appendLog(serverId, level, text) {
+async function appendLog(serverId, level, text, userId = null) {
   const clean = String(text || "").trim();
   if (!clean) return;
   console.log(`[${serverId}] [${level}] ${clean}`);
   if (!supabase) return;
-  await supabase.from("bot_logs").insert({
-    server_id: serverId,
+
+  const numericServerId = Number(serverId);
+  if (!Number.isSafeInteger(numericServerId) || numericServerId <= 0) {
+    return;
+  }
+
+  const row = {
+    bot_server_id: numericServerId,
     level,
     message: clean.slice(0, 4000)
-  });
+  };
+  if (userId) {
+    row.user_id = userId;
+  }
+
+  await supabase.from("bot_logs").insert(row);
 }
 
 function authenticate(req, res, next) {
@@ -74,7 +90,9 @@ function runCommand(cmd, args, cwd, env = process.env, timeout = INSTALL_TIMEOUT
       (err, stdout, stderr) => {
         if (err) {
           if (err.code === "ETIMEDOUT") {
-            return reject(new Error(`Command timed out after ${timeout}ms: ${cmd} ${args.join(" ")}`));
+            return reject(
+              new Error(`Command timed out after ${timeout}ms: ${cmd} ${args.join(" ")}`)
+            );
           }
           return reject(new Error(stderr || err.message));
         }
@@ -116,7 +134,7 @@ function findBotRoot(dir) {
   return dir;
 }
 
-async function installDependencies(serverId, botDir) {
+async function installDependencies(serverId, botDir, userId = null) {
   if (fs.existsSync(path.join(botDir, "package.json"))) {
     const npmCacheDir = path.join("/tmp", "npm-cache");
     const npmTmpDir = path.join("/tmp", "npm-tmp");
@@ -154,7 +172,8 @@ async function installDependencies(serverId, botDir) {
       await appendLog(
         serverId,
         "info",
-        `Offline npm install had an issue (${err.message}); retrying online...`
+        `Offline npm install had an issue (${err.message}); retrying online...`,
+        userId
       );
       const onlineArgs = [
         "install",
@@ -215,6 +234,7 @@ function computeBotHeapMb(requestedHeapMb) {
 }
 
 function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
+  const userId = options.userId || null;
   const existing = runningBots.get(serverId);
   if (existing && existing.process && !existing.process.killed) {
     existing.manualStop = true;
@@ -255,8 +275,12 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
     }
   });
 
+  let lastStartTime = Date.now();
+  let rapidCrashCount = options.rapidCrashCount || 0;
+
   const entry = {
     serverId,
+    userId,
     botDir,
     startCommand,
     sessionId: cleanSession,
@@ -269,15 +293,22 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
   };
 
   child.stdout.on("data", (data) => {
-    appendLog(serverId, "info", data.toString());
+    appendLog(serverId, "info", data.toString(), userId);
   });
 
   child.stderr.on("data", (data) => {
-    appendLog(serverId, "error", data.toString());
+    appendLog(serverId, "error", data.toString(), userId);
   });
 
   child.on("exit", (code) => {
-    appendLog(serverId, "info", `Process exited with code ${code}`);
+    const livedMs = Date.now() - lastStartTime;
+    appendLog(
+      serverId,
+      "info",
+      `Process exited with code ${code} (after ${livedMs}ms)`,
+      userId
+    );
+
     const current = runningBots.get(serverId);
     if (!current || current.process !== child) return;
 
@@ -287,21 +318,40 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
       return;
     }
 
+    if (livedMs < RAPID_CRASH_WINDOW_MS) {
+      rapidCrashCount += 1;
+    } else {
+      rapidCrashCount = 0;
+    }
+
+    if (rapidCrashCount >= MAX_RAPID_CRASHES) {
+      const msg = `Stopped auto-restart after ${MAX_RAPID_CRASHES} rapid exits. Check SESSION_ID or bot logs.`;
+      appendLog(serverId, "error", msg, userId);
+      runningBots.delete(serverId);
+      updateBotStatus(serverId, "error", msg);
+      return;
+    }
+
     if (current.autoRestart) {
+      const backoffMs = RESTART_DELAY_MS * Math.min(rapidCrashCount + 1, 5);
       current.restarts += 1;
       appendLog(
         serverId,
         "info",
-        `Auto-restarting in ${RESTART_DELAY_MS}ms (attempt #${current.restarts})...`
+        `Auto-restarting in ${backoffMs}ms (attempt #${current.restarts})...`,
+        userId
       );
       setTimeout(() => {
         const latest = runningBots.get(serverId);
         if (!latest || latest.manualStop) return;
+        lastStartTime = Date.now();
         startBotProcess(serverId, botDir, startCommand, sessionId, {
           heapMb: options.heapMb,
-          autoRestart: true
+          autoRestart: true,
+          userId,
+          rapidCrashCount
         });
-      }, RESTART_DELAY_MS);
+      }, backoffMs);
     } else {
       runningBots.delete(serverId);
       updateBotStatus(serverId, code === 0 ? "stopped" : "error");
@@ -328,6 +378,8 @@ app.get("/health", (req, res) => {
 app.post("/api/deploy", authenticate, async (req, res) => {
   const {
     serverId,
+    userId,
+    user_id,
     sourceType,
     repoUrl,
     zipUrl,
@@ -336,6 +388,8 @@ app.post("/api/deploy", authenticate, async (req, res) => {
     heapMb,
     autoRestart
   } = req.body || {};
+
+  const resolvedUserId = userId || user_id || null;
 
   if (!serverId || !sourceType) {
     return res.status(400).json({ error: "serverId and sourceType are required" });
@@ -346,9 +400,13 @@ app.post("/api/deploy", authenticate, async (req, res) => {
 
   try {
     await updateBotStatus(safeId, "building");
-    await appendLog(safeId, "info", `Starting deployment (${sourceType})...`);
+    await appendLog(
+      safeId,
+      "info",
+      `Starting deployment (${sourceType})...`,
+      resolvedUserId
+    );
 
-    // Stop only this serverId if already running; other bots keep running
     const existing = runningBots.get(safeId);
     if (existing && existing.process && !existing.process.killed) {
       existing.manualStop = true;
@@ -360,36 +418,43 @@ app.post("/api/deploy", authenticate, async (req, res) => {
 
     if (sourceType === "github") {
       if (!repoUrl) {
-        return res.status(400).json({ error: "repoUrl is required for github sourceType" });
+        return res
+          .status(400)
+          .json({ error: "repoUrl is required for github sourceType" });
       }
       await runCommand("git", ["clone", "--depth", "1", repoUrl, targetDir], WORK_ROOT);
     } else if (sourceType === "zip") {
       if (!zipUrl) {
-        return res.status(400).json({ error: "zipUrl is required for zip sourceType" });
+        return res
+          .status(400)
+          .json({ error: "zipUrl is required for zip sourceType" });
       }
       await downloadAndExtractZip(zipUrl, targetDir);
     } else {
-      return res.status(400).json({ error: "sourceType must be 'github' or 'zip'" });
+      return res
+        .status(400)
+        .json({ error: "sourceType must be 'github' or 'zip'" });
     }
 
     const botDir = findBotRoot(targetDir);
     injectSessionId(botDir, sessionId);
 
-    await appendLog(safeId, "info", "Installing dependencies...");
-    const installedWith = await installDependencies(safeId, botDir);
+    await appendLog(safeId, "info", "Installing dependencies...", resolvedUserId);
+    const installedWith = await installDependencies(safeId, botDir, resolvedUserId);
 
     const { commandText: startedCommand, heapMb: allocatedHeapMb } = startBotProcess(
       safeId,
       botDir,
       startCommand,
       sessionId,
-      { heapMb, autoRestart }
+      { heapMb, autoRestart, userId: resolvedUserId }
     );
     await updateBotStatus(safeId, "running");
     await appendLog(
       safeId,
       "info",
-      `Bot started with: ${startedCommand} (heap cap: ${allocatedHeapMb}MB)`
+      `Bot started with: ${startedCommand} (heap cap: ${allocatedHeapMb}MB)`,
+      resolvedUserId
     );
 
     return res.status(200).json({
@@ -401,7 +466,12 @@ app.post("/api/deploy", authenticate, async (req, res) => {
     });
   } catch (err) {
     await updateBotStatus(safeId, "error", err.message);
-    await appendLog(safeId, "error", `Deployment failed: ${err.message}`);
+    await appendLog(
+      safeId,
+      "error",
+      `Deployment failed: ${err.message}`,
+      resolvedUserId
+    );
     return res.status(500).json({
       deployed: false,
       serverId: safeId,
@@ -426,15 +496,24 @@ app.post("/api/input", authenticate, async (req, res) => {
   const stdin = entry?.stdin;
 
   if (!entry || !stdin || stdin.destroyed || !stdin.writable) {
-    return res.status(404).json({ error: `Bot ${safeId} is not running or stdin is closed` });
+    return res
+      .status(404)
+      .json({ error: `Bot ${safeId} is not running or stdin is closed` });
   }
 
   const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
   stdin.write(payload, "utf8", async (err) => {
     if (err) {
-      return res.status(500).json({ error: `Failed to write stdin: ${err.message}` });
+      return res
+        .status(500)
+        .json({ error: `Failed to write stdin: ${err.message}` });
     }
-    await appendLog(safeId, "info", `[input] ${rawInput.replace(/\r?\n$/, "")}`);
+    await appendLog(
+      safeId,
+      "info",
+      `[input] ${rawInput.replace(/\r?\n$/, "")}`,
+      entry.userId
+    );
     return res.status(200).json({ ok: true, serverId: safeId });
   });
 });
@@ -445,6 +524,8 @@ app.post("/api/stop", authenticate, async (req, res) => {
 
   const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
   const entry = runningBots.get(safeId);
+  const userId = entry?.userId || null;
+
   if (entry) {
     entry.manualStop = true;
     if (entry.process && !entry.process.killed) {
@@ -453,10 +534,11 @@ app.post("/api/stop", authenticate, async (req, res) => {
     runningBots.delete(safeId);
   }
   await updateBotStatus(safeId, "stopped");
-  await appendLog(safeId, "info", "Bot stopped manually.");
+  await appendLog(safeId, "info", "Bot stopped manually.", userId);
   return res.status(200).json({ stopped: true, serverId: safeId });
 });
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
 });
+    
