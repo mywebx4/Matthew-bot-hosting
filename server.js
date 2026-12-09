@@ -1,6 +1,8 @@
 const express = require("express");
 const fs = require("fs");
+const fsp = require("fs/promises");
 const path = require("path");
+const os = require("os");
 const { execFile, spawn } = require("child_process");
 const AdmZip = require("adm-zip");
 const { createClient } = require("@supabase/supabase-js");
@@ -11,6 +13,13 @@ app.use(express.json());
 const PORT = process.env.PORT || 10000;
 const WORKER_API_KEY = process.env.WORKER_API_KEY;
 const WORK_ROOT = "/tmp/bots";
+const DEFAULT_BOT_HEAP_MB = Number(process.env.BOT_HEAP_MB || 256);
+const WORKER_RESERVE_MB = Number(process.env.WORKER_RESERVE_MB || 192);
+const MIN_BOT_HEAP_MB = Number(process.env.MIN_BOT_HEAP_MB || 128);
+const INSTALL_TIMEOUT_MS = Number(process.env.INSTALL_TIMEOUT_MS || 240000);
+const RESTART_DELAY_MS = 2000;
+
+// Map<serverId, BotEntry>
 const runningBots = new Map();
 
 const supabase =
@@ -51,17 +60,24 @@ function authenticate(req, res, next) {
   next();
 }
 
-function runCommand(cmd, args, cwd) {
+function runCommand(cmd, args, cwd, env = process.env, timeout = INSTALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     execFile(
       cmd,
       args,
       {
         cwd,
+        env,
+        timeout,
         maxBuffer: 10 * 1024 * 1024
       },
       (err, stdout, stderr) => {
-        if (err) return reject(new Error(stderr || err.message));
+        if (err) {
+          if (err.code === "ETIMEDOUT") {
+            return reject(new Error(`Command timed out after ${timeout}ms: ${cmd} ${args.join(" ")}`));
+          }
+          return reject(new Error(stderr || err.message));
+        }
         resolve(stdout);
       }
     );
@@ -100,44 +116,69 @@ function findBotRoot(dir) {
   return dir;
 }
 
-async function installDependencies(botDir) {
+async function installDependencies(serverId, botDir) {
   if (fs.existsSync(path.join(botDir, "package.json"))) {
-    await new Promise((resolve, reject) => {
-      execFile(
-        "npm",
-        [
-          "install",
-          "--omit=dev",
-          "--omit=optional",
-          "--no-audit",
-          "--no-fund",
-          "--prefer-offline"
-        ],
-        {
-          cwd: botDir,
-          maxBuffer: 10 * 1024 * 1024,
-          env: {
-            ...process.env,
-            NODE_OPTIONS: "--max-old-space-size=256",
-            npm_config_loglevel: "notice"
-          }
-        },
-        (err, stdout, stderr) => {
-          if (err) return reject(new Error(stderr || err.message));
-          resolve(stdout);
-        }
+    const npmCacheDir = path.join("/tmp", "npm-cache");
+    const npmTmpDir = path.join("/tmp", "npm-tmp");
+    await fsp.mkdir(npmCacheDir, { recursive: true });
+    await fsp.mkdir(npmTmpDir, { recursive: true });
+
+    const npmEnv = {
+      ...process.env,
+      NODE_ENV: "production",
+      NODE_OPTIONS: "--max-old-space-size=256",
+      npm_config_cache: npmCacheDir,
+      npm_config_tmp: npmTmpDir,
+      npm_config_audit: "false",
+      npm_config_fund: "false",
+      npm_config_yes: "true",
+      npm_config_loglevel: "notice"
+    };
+
+    const offlineArgs = [
+      "install",
+      "--omit=dev",
+      "--omit=optional",
+      "--no-audit",
+      "--no-fund",
+      "--prefer-offline"
+    ];
+
+    try {
+      await runCommand("npm", offlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
+      return "npm install --omit=dev --omit=optional --no-audit --no-fund --prefer-offline";
+    } catch (err) {
+      if (String(err.message || "").includes("timed out")) {
+        throw err;
+      }
+      await appendLog(
+        serverId,
+        "info",
+        `Offline npm install had an issue (${err.message}); retrying online...`
       );
-    });
-    return "npm install --omit=dev --omit=optional --no-audit --no-fund";
+      const onlineArgs = [
+        "install",
+        "--omit=dev",
+        "--omit=optional",
+        "--no-audit",
+        "--no-fund"
+      ];
+      await runCommand("npm", onlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
+      return "npm install --omit=dev --omit=optional --no-audit --no-fund";
+    }
   }
+
   if (fs.existsSync(path.join(botDir, "requirements.txt"))) {
     await runCommand(
       "pip",
       ["install", "--no-cache-dir", "-r", "requirements.txt"],
-      botDir
+      botDir,
+      process.env,
+      INSTALL_TIMEOUT_MS
     );
     return "pip install --no-cache-dir -r requirements.txt";
   }
+
   return "none";
 }
 
@@ -154,10 +195,30 @@ function injectSessionId(botDir, sessionId) {
   fs.writeFileSync(envPath, updatedEnv, "utf8");
 }
 
-function startBotProcess(serverId, botDir, startCommand, sessionId) {
+function computeBotHeapMb(requestedHeapMb) {
+  const desiredCap = Math.max(
+    MIN_BOT_HEAP_MB,
+    Number(requestedHeapMb || DEFAULT_BOT_HEAP_MB)
+  );
+  const freeOsMb = Math.floor(os.freemem() / (1024 * 1024));
+  const totalOsMb = Math.floor(os.totalmem() / (1024 * 1024));
+  const activeCount = runningBots.size;
+
+  const usableFreeMb = Math.max(MIN_BOT_HEAP_MB, freeOsMb - WORKER_RESERVE_MB);
+  const sharePerBotMb = Math.floor(usableFreeMb / Math.max(1, activeCount + 1));
+  const totalShareMb = Math.max(
+    MIN_BOT_HEAP_MB,
+    Math.floor((totalOsMb - WORKER_RESERVE_MB) / Math.max(1, activeCount + 1))
+  );
+
+  return Math.max(MIN_BOT_HEAP_MB, Math.min(desiredCap, sharePerBotMb, totalShareMb));
+}
+
+function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
   const existing = runningBots.get(serverId);
-  if (existing && !existing.killed) {
-    existing.kill("SIGTERM");
+  if (existing && existing.process && !existing.process.killed) {
+    existing.manualStop = true;
+    existing.process.kill("SIGTERM");
   }
 
   let cmd = "node";
@@ -175,15 +236,37 @@ function startBotProcess(serverId, botDir, startCommand, sessionId) {
     args = ["bot.py"];
   }
 
+  const heapMb = computeBotHeapMb(options.heapMb);
+  if (cmd === "node" || cmd === process.execPath) {
+    const hasHeapFlag = args.some((a) => a.startsWith("--max-old-space-size"));
+    if (!hasHeapFlag) {
+      args = [`--max-old-space-size=${heapMb}`, ...args];
+    }
+  }
+
   const cleanSession = String(sessionId || "").trim();
   const child = spawn(cmd, args, {
     cwd: botDir,
-    stdio: "pipe",
+    stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...process.env,
+      BOT_HEAP_MB: String(heapMb),
       ...(cleanSession ? { SESSION_ID: cleanSession } : {})
     }
   });
+
+  const entry = {
+    serverId,
+    botDir,
+    startCommand,
+    sessionId: cleanSession,
+    heapMb,
+    autoRestart: options.autoRestart === undefined ? true : Boolean(options.autoRestart),
+    manualStop: false,
+    restarts: existing ? existing.restarts : 0,
+    process: child,
+    stdin: child.stdin
+  };
 
   child.stdout.on("data", (data) => {
     appendLog(serverId, "info", data.toString());
@@ -195,12 +278,41 @@ function startBotProcess(serverId, botDir, startCommand, sessionId) {
 
   child.on("exit", (code) => {
     appendLog(serverId, "info", `Process exited with code ${code}`);
-    runningBots.delete(serverId);
-    updateBotStatus(serverId, code === 0 ? "stopped" : "error");
+    const current = runningBots.get(serverId);
+    if (!current || current.process !== child) return;
+
+    if (current.manualStop) {
+      runningBots.delete(serverId);
+      updateBotStatus(serverId, "stopped");
+      return;
+    }
+
+    if (current.autoRestart) {
+      current.restarts += 1;
+      appendLog(
+        serverId,
+        "info",
+        `Auto-restarting in ${RESTART_DELAY_MS}ms (attempt #${current.restarts})...`
+      );
+      setTimeout(() => {
+        const latest = runningBots.get(serverId);
+        if (!latest || latest.manualStop) return;
+        startBotProcess(serverId, botDir, startCommand, sessionId, {
+          heapMb: options.heapMb,
+          autoRestart: true
+        });
+      }, RESTART_DELAY_MS);
+    } else {
+      runningBots.delete(serverId);
+      updateBotStatus(serverId, code === 0 ? "stopped" : "error");
+    }
   });
 
-  runningBots.set(serverId, child);
-  return `${cmd} ${args.join(" ")}`.trim();
+  runningBots.set(serverId, entry);
+  return {
+    commandText: `${cmd} ${args.join(" ")}`.trim(),
+    heapMb
+  };
 }
 
 app.get("/health", (req, res) => {
@@ -208,13 +320,22 @@ app.get("/health", (req, res) => {
     ok: true,
     supabaseConnected: Boolean(supabase),
     uptimeSeconds: Math.floor(process.uptime()),
+    freeMemoryMb: Math.floor(os.freemem() / (1024 * 1024)),
     activeBots: Array.from(runningBots.keys())
   });
 });
 
 app.post("/api/deploy", authenticate, async (req, res) => {
-  const { serverId, sourceType, repoUrl, zipUrl, startCommand, sessionId } =
-    req.body || {};
+  const {
+    serverId,
+    sourceType,
+    repoUrl,
+    zipUrl,
+    startCommand,
+    sessionId,
+    heapMb,
+    autoRestart
+  } = req.body || {};
 
   if (!serverId || !sourceType) {
     return res.status(400).json({ error: "serverId and sourceType are required" });
@@ -226,6 +347,13 @@ app.post("/api/deploy", authenticate, async (req, res) => {
   try {
     await updateBotStatus(safeId, "building");
     await appendLog(safeId, "info", `Starting deployment (${sourceType})...`);
+
+    // Stop only this serverId if already running; other bots keep running
+    const existing = runningBots.get(safeId);
+    if (existing && existing.process && !existing.process.killed) {
+      existing.manualStop = true;
+      existing.process.kill("SIGTERM");
+    }
 
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.mkdirSync(targetDir, { recursive: true });
@@ -248,17 +376,28 @@ app.post("/api/deploy", authenticate, async (req, res) => {
     injectSessionId(botDir, sessionId);
 
     await appendLog(safeId, "info", "Installing dependencies...");
-    const installedWith = await installDependencies(botDir);
+    const installedWith = await installDependencies(safeId, botDir);
 
-    const startedCommand = startBotProcess(safeId, botDir, startCommand, sessionId);
+    const { commandText: startedCommand, heapMb: allocatedHeapMb } = startBotProcess(
+      safeId,
+      botDir,
+      startCommand,
+      sessionId,
+      { heapMb, autoRestart }
+    );
     await updateBotStatus(safeId, "running");
-    await appendLog(safeId, "info", `Bot started with: ${startedCommand}`);
+    await appendLog(
+      safeId,
+      "info",
+      `Bot started with: ${startedCommand} (heap cap: ${allocatedHeapMb}MB)`
+    );
 
     return res.status(200).json({
       deployed: true,
       serverId: safeId,
       installedWith,
-      startedCommand
+      startedCommand,
+      heapMb: allocatedHeapMb
     });
   } catch (err) {
     await updateBotStatus(safeId, "error", err.message);
@@ -271,14 +410,46 @@ app.post("/api/deploy", authenticate, async (req, res) => {
   }
 });
 
+app.post("/api/input", authenticate, async (req, res) => {
+  const { serverId, input, data, command } = req.body || {};
+  const rawInput = input ?? data ?? command;
+
+  if (!serverId) {
+    return res.status(400).json({ error: "serverId is required" });
+  }
+  if (typeof rawInput !== "string") {
+    return res.status(400).json({ error: "input string is required" });
+  }
+
+  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
+  const entry = runningBots.get(safeId);
+  const stdin = entry?.stdin;
+
+  if (!entry || !stdin || stdin.destroyed || !stdin.writable) {
+    return res.status(404).json({ error: `Bot ${safeId} is not running or stdin is closed` });
+  }
+
+  const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
+  stdin.write(payload, "utf8", async (err) => {
+    if (err) {
+      return res.status(500).json({ error: `Failed to write stdin: ${err.message}` });
+    }
+    await appendLog(safeId, "info", `[input] ${rawInput.replace(/\r?\n$/, "")}`);
+    return res.status(200).json({ ok: true, serverId: safeId });
+  });
+});
+
 app.post("/api/stop", authenticate, async (req, res) => {
   const { serverId } = req.body || {};
   if (!serverId) return res.status(400).json({ error: "serverId is required" });
 
   const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const child = runningBots.get(safeId);
-  if (child && !child.killed) {
-    child.kill("SIGTERM");
+  const entry = runningBots.get(safeId);
+  if (entry) {
+    entry.manualStop = true;
+    if (entry.process && !entry.process.killed) {
+      entry.process.kill("SIGTERM");
+    }
     runningBots.delete(safeId);
   }
   await updateBotStatus(safeId, "stopped");
