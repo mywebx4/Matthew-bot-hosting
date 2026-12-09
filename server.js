@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const { execFile, spawn } = require("child_process");
 const AdmZip = require("adm-zip");
+const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
 app.use(express.json());
@@ -11,6 +12,33 @@ const PORT = process.env.PORT || 3000;
 const WORKER_API_KEY = process.env.WORKER_API_KEY;
 const WORK_ROOT = "/tmp/bots";
 const runningBots = new Map();
+
+const supabase =
+  process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY)
+    : null;
+
+async function updateBotStatus(serverId, status, errorMessage = null) {
+  if (!supabase) return;
+  await supabase.from("bot_servers").upsert({
+    id: serverId,
+    status,
+    error_message: errorMessage,
+    updated_at: new Date().toISOString()
+  });
+}
+
+async function appendLog(serverId, level, text) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  console.log(`[${serverId}] [${level}] ${clean}`);
+  if (!supabase) return;
+  await supabase.from("bot_logs").insert({
+    server_id: serverId,
+    level,
+    message: clean.slice(0, 4000)
+  });
+}
 
 function authenticate(req, res, next) {
   if (!WORKER_API_KEY) return next();
@@ -48,7 +76,6 @@ function findBotRoot(dir) {
   const hasReq = fs.existsSync(path.join(dir, "requirements.txt"));
   if (hasPkg || hasReq) return dir;
 
-  // Sometimes a ZIP extracts into a single subfolder (e.g. bot-main/)
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   const folders = entries.filter((e) => e.isDirectory());
   if (folders.length === 1) {
@@ -102,16 +129,17 @@ function startBotProcess(serverId, botDir, startCommand) {
   });
 
   child.stdout.on("data", (data) => {
-    console.log(`[${serverId}] ${data.toString().trim()}`);
+    appendLog(serverId, "info", data.toString());
   });
 
   child.stderr.on("data", (data) => {
-    console.error(`[${serverId} ERR] ${data.toString().trim()}`);
+    appendLog(serverId, "error", data.toString());
   });
 
   child.on("exit", (code) => {
-    console.log(`[${serverId}] exited with code ${code}`);
+    appendLog(serverId, "info", `Process exited with code ${code}`);
     runningBots.delete(serverId);
+    updateBotStatus(serverId, code === 0 ? "stopped" : "error");
   });
 
   runningBots.set(serverId, child);
@@ -121,6 +149,7 @@ function startBotProcess(serverId, botDir, startCommand) {
 app.get("/health", (req, res) => {
   res.status(200).json({
     ok: true,
+    supabaseConnected: Boolean(supabase),
     uptimeSeconds: Math.floor(process.uptime()),
     activeBots: Array.from(runningBots.keys())
   });
@@ -130,15 +159,16 @@ app.post("/api/deploy", authenticate, async (req, res) => {
   const { serverId, sourceType, repoUrl, zipUrl, startCommand } = req.body || {};
 
   if (!serverId || !sourceType) {
-    return res.status(400).json({
-      error: "serverId and sourceType are required"
-    });
+    return res.status(400).json({ error: "serverId and sourceType are required" });
   }
 
   const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
   const targetDir = path.join(WORK_ROOT, safeId);
 
   try {
+    await updateBotStatus(safeId, "building");
+    await appendLog(safeId, "info", `Starting deployment (${sourceType})...`);
+
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.mkdirSync(targetDir, { recursive: true });
 
@@ -157,17 +187,22 @@ app.post("/api/deploy", authenticate, async (req, res) => {
     }
 
     const botDir = findBotRoot(targetDir);
+    await appendLog(safeId, "info", "Installing dependencies...");
     const installedWith = await installDependencies(botDir);
+
     const startedCommand = startBotProcess(safeId, botDir, startCommand);
+    await updateBotStatus(safeId, "running");
+    await appendLog(safeId, "info", `Bot started with: ${startedCommand}`);
 
     return res.status(200).json({
       deployed: true,
       serverId: safeId,
-      sourceType,
       installedWith,
       startedCommand
     });
   } catch (err) {
+    await updateBotStatus(safeId, "error", err.message);
+    await appendLog(safeId, "error", `Deployment failed: ${err.message}`);
     return res.status(500).json({
       deployed: false,
       serverId: safeId,
@@ -176,6 +211,22 @@ app.post("/api/deploy", authenticate, async (req, res) => {
   }
 });
 
+app.post("/api/stop", authenticate, async (req, res) => {
+  const { serverId } = req.body || {};
+  if (!serverId) return res.status(400).json({ error: "serverId is required" });
+
+  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
+  const child = runningBots.get(safeId);
+  if (child && !child.killed) {
+    child.kill("SIGTERM");
+    runningBots.delete(safeId);
+  }
+  await updateBotStatus(safeId, "stopped");
+  await appendLog(safeId, "info", "Bot stopped manually.");
+  return res.status(200).json({ stopped: true, serverId: safeId });
+});
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
 });
+      
