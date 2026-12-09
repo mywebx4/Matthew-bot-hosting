@@ -53,10 +53,18 @@ function authenticate(req, res, next) {
 
 function runCommand(cmd, args, cwd) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(stderr || err.message));
-      resolve(stdout);
-    });
+    execFile(
+      cmd,
+      args,
+      {
+        cwd,
+        maxBuffer: 10 * 1024 * 1024
+      },
+      (err, stdout, stderr) => {
+        if (err) return reject(new Error(stderr || err.message));
+        resolve(stdout);
+      }
+    );
   });
 }
 
@@ -94,15 +102,40 @@ function findBotRoot(dir) {
 
 async function installDependencies(botDir) {
   if (fs.existsSync(path.join(botDir, "package.json"))) {
-    await runCommand(
-      "npm",
-      ["install", "--omit=dev", "--no-audit", "--no-fund"],
-      botDir
-    );
-    return "npm install --omit=dev --no-audit --no-fund";
+    await new Promise((resolve, reject) => {
+      execFile(
+        "npm",
+        [
+          "install",
+          "--omit=dev",
+          "--omit=optional",
+          "--no-audit",
+          "--no-fund",
+          "--prefer-offline"
+        ],
+        {
+          cwd: botDir,
+          maxBuffer: 10 * 1024 * 1024,
+          env: {
+            ...process.env,
+            NODE_OPTIONS: "--max-old-space-size=256",
+            npm_config_loglevel: "notice"
+          }
+        },
+        (err, stdout, stderr) => {
+          if (err) return reject(new Error(stderr || err.message));
+          resolve(stdout);
+        }
+      );
+    });
+    return "npm install --omit=dev --omit=optional --no-audit --no-fund";
   }
   if (fs.existsSync(path.join(botDir, "requirements.txt"))) {
-    await runCommand("pip", ["install", "--no-cache-dir", "-r", "requirements.txt"], botDir);
+    await runCommand(
+      "pip",
+      ["install", "--no-cache-dir", "-r", "requirements.txt"],
+      botDir
+    );
     return "pip install --no-cache-dir -r requirements.txt";
   }
   return "none";
@@ -256,4 +289,3 @@ app.post("/api/stop", authenticate, async (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
 });
-                      
