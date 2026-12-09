@@ -8,7 +8,7 @@ const { createClient } = require("@supabase/supabase-js");
 const app = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 10000;
 const WORKER_API_KEY = process.env.WORKER_API_KEY;
 const WORK_ROOT = "/tmp/bots";
 const runningBots = new Map();
@@ -42,7 +42,9 @@ async function appendLog(serverId, level, text) {
 
 function authenticate(req, res, next) {
   if (!WORKER_API_KEY) return next();
-  const providedKey = req.headers["x-worker-key"];
+  const bearer = (req.headers["authorization"] || "").replace(/^Bearer\s+/i, "");
+  const providedKey =
+    req.headers["x-api-key"] || req.headers["x-worker-key"] || bearer;
   if (providedKey !== WORKER_API_KEY) {
     return res.status(401).json({ error: "Unauthorized" });
   }
@@ -92,17 +94,34 @@ function findBotRoot(dir) {
 
 async function installDependencies(botDir) {
   if (fs.existsSync(path.join(botDir, "package.json"))) {
-    await runCommand("npm", ["install"], botDir);
-    return "npm install";
+    await runCommand(
+      "npm",
+      ["install", "--omit=dev", "--no-audit", "--no-fund"],
+      botDir
+    );
+    return "npm install --omit=dev --no-audit --no-fund";
   }
   if (fs.existsSync(path.join(botDir, "requirements.txt"))) {
-    await runCommand("pip", ["install", "-r", "requirements.txt"], botDir);
-    return "pip install -r requirements.txt";
+    await runCommand("pip", ["install", "--no-cache-dir", "-r", "requirements.txt"], botDir);
+    return "pip install --no-cache-dir -r requirements.txt";
   }
   return "none";
 }
 
-function startBotProcess(serverId, botDir, startCommand) {
+function injectSessionId(botDir, sessionId) {
+  const cleanSession = String(sessionId || "").trim();
+  if (!cleanSession) return;
+
+  const envPath = path.join(botDir, ".env");
+  const existingEnv = fs.existsSync(envPath)
+    ? fs.readFileSync(envPath, "utf8")
+    : "";
+  const cleanedEnv = existingEnv.replace(/^SESSION_ID=.*$/gm, "").trim();
+  const updatedEnv = `${cleanedEnv}\nSESSION_ID=${cleanSession}\n`.trimStart();
+  fs.writeFileSync(envPath, updatedEnv, "utf8");
+}
+
+function startBotProcess(serverId, botDir, startCommand, sessionId) {
   const existing = runningBots.get(serverId);
   if (existing && !existing.killed) {
     existing.kill("SIGTERM");
@@ -123,9 +142,14 @@ function startBotProcess(serverId, botDir, startCommand) {
     args = ["bot.py"];
   }
 
+  const cleanSession = String(sessionId || "").trim();
   const child = spawn(cmd, args, {
     cwd: botDir,
-    stdio: "pipe"
+    stdio: "pipe",
+    env: {
+      ...process.env,
+      ...(cleanSession ? { SESSION_ID: cleanSession } : {})
+    }
   });
 
   child.stdout.on("data", (data) => {
@@ -156,7 +180,8 @@ app.get("/health", (req, res) => {
 });
 
 app.post("/api/deploy", authenticate, async (req, res) => {
-  const { serverId, sourceType, repoUrl, zipUrl, startCommand } = req.body || {};
+  const { serverId, sourceType, repoUrl, zipUrl, startCommand, sessionId } =
+    req.body || {};
 
   if (!serverId || !sourceType) {
     return res.status(400).json({ error: "serverId and sourceType are required" });
@@ -187,10 +212,12 @@ app.post("/api/deploy", authenticate, async (req, res) => {
     }
 
     const botDir = findBotRoot(targetDir);
+    injectSessionId(botDir, sessionId);
+
     await appendLog(safeId, "info", "Installing dependencies...");
     const installedWith = await installDependencies(botDir);
 
-    const startedCommand = startBotProcess(safeId, botDir, startCommand);
+    const startedCommand = startBotProcess(safeId, botDir, startCommand, sessionId);
     await updateBotStatus(safeId, "running");
     await appendLog(safeId, "info", `Bot started with: ${startedCommand}`);
 
@@ -229,4 +256,4 @@ app.post("/api/stop", authenticate, async (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
 });
-      
+                      
