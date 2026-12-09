@@ -13,6 +13,7 @@ app.use(express.json());
 const PORT = process.env.PORT || 10000;
 const WORKER_API_KEY = process.env.WORKER_API_KEY;
 const WORK_ROOT = "/tmp/bots";
+const CLEANUP_INTERVAL_MS = Number(process.env.CLEANUP_INTERVAL_MS || 2_000);
 const DEFAULT_BOT_HEAP_MB = Number(process.env.BOT_HEAP_MB || 256);
 const WORKER_RESERVE_MB = Number(process.env.WORKER_RESERVE_MB || 192);
 const MIN_BOT_HEAP_MB = Number(process.env.MIN_BOT_HEAP_MB || 128);
@@ -21,13 +22,45 @@ const RESTART_DELAY_MS = 2000;
 const MAX_RAPID_CRASHES = 5;
 const RAPID_CRASH_WINDOW_MS = 15000;
 
+const LOVABLE_LOG_URL = process.env.LOVABLE_LOG_URL || "";
+const LOG_SECRET = process.env.LOG_SECRET || "";
+
 // Map<serverId, BotEntry>
 const runningBots = new Map();
+let isCleaningStorage = false;
+let isInstallingDeps = false;
 
 const supabase =
   process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY
     ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY)
     : null;
+
+async function forwardLogToLovable(serverId, level, message, userId = null) {
+  if (!LOVABLE_LOG_URL || typeof fetch !== "function") return;
+
+  try {
+    const res = await fetch(LOVABLE_LOG_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(LOG_SECRET ? { Authorization: `Bearer ${LOG_SECRET}` } : {})
+      },
+      body: JSON.stringify({
+        serverId: String(serverId),
+        userId,
+        level,
+        message,
+        timestamp: new Date().toISOString()
+      })
+    });
+
+    if (!res.ok) {
+      console.error(`[${serverId}] Lovable log webhook returned HTTP ${res.status}`);
+    }
+  } catch (err) {
+    console.error(`[${serverId}] Failed to forward log to Lovable: ${err.message}`);
+  }
+}
 
 async function updateBotStatus(serverId, status, errorMessage = null) {
   if (!supabase) return;
@@ -46,6 +79,10 @@ async function appendLog(serverId, level, text, userId = null) {
   const clean = String(text || "").trim();
   if (!clean) return;
   console.log(`[${serverId}] [${level}] ${clean}`);
+
+  const boundedMessage = clean.slice(0, 4000);
+  await forwardLogToLovable(serverId, level, boundedMessage, userId);
+
   if (!supabase) return;
 
   const numericServerId = Number(serverId);
@@ -56,7 +93,7 @@ async function appendLog(serverId, level, text, userId = null) {
   const row = {
     bot_server_id: numericServerId,
     level,
-    message: clean.slice(0, 4000)
+    message: boundedMessage
   };
   if (userId) {
     row.user_id = userId;
@@ -109,10 +146,10 @@ async function downloadAndExtractZip(zipUrl, targetDir) {
   }
   const buffer = Buffer.from(await response.arrayBuffer());
   const zipPath = path.join("/tmp", `upload-${Date.now()}.zip`);
-  fs.writeFileSync(zipPath, buffer);
+  await fsp.writeFile(zipPath, buffer);
   const zip = new AdmZip(zipPath);
   zip.extractAllTo(targetDir, true);
-  fs.unlinkSync(zipPath);
+  await fsp.rm(zipPath, { force: true });
 }
 
 function findBotRoot(dir) {
@@ -162,40 +199,50 @@ async function installDependencies(serverId, botDir, userId = null) {
       "--prefer-offline"
     ];
 
+    isInstallingDeps = true;
     try {
-      await runCommand("npm", offlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
-      return "npm install --omit=dev --omit=optional --no-audit --no-fund --prefer-offline";
-    } catch (err) {
-      if (String(err.message || "").includes("timed out")) {
-        throw err;
+      try {
+        await runCommand("npm", offlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
+        return "npm install --omit=dev --omit=optional --no-audit --no-fund --prefer-offline";
+      } catch (err) {
+        if (String(err.message || "").includes("timed out")) {
+          throw err;
+        }
+        await appendLog(
+          serverId,
+          "info",
+          `Offline npm install had an issue (${err.message}); retrying online...`,
+          userId
+        );
+        const onlineArgs = [
+          "install",
+          "--omit=dev",
+          "--omit=optional",
+          "--no-audit",
+          "--no-fund"
+        ];
+        await runCommand("npm", onlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
+        return "npm install --omit=dev --omit=optional --no-audit --no-fund";
       }
-      await appendLog(
-        serverId,
-        "info",
-        `Offline npm install had an issue (${err.message}); retrying online...`,
-        userId
-      );
-      const onlineArgs = [
-        "install",
-        "--omit=dev",
-        "--omit=optional",
-        "--no-audit",
-        "--no-fund"
-      ];
-      await runCommand("npm", onlineArgs, botDir, npmEnv, INSTALL_TIMEOUT_MS);
-      return "npm install --omit=dev --omit=optional --no-audit --no-fund";
+    } finally {
+      isInstallingDeps = false;
     }
   }
 
   if (fs.existsSync(path.join(botDir, "requirements.txt"))) {
-    await runCommand(
-      "pip",
-      ["install", "--no-cache-dir", "-r", "requirements.txt"],
-      botDir,
-      process.env,
-      INSTALL_TIMEOUT_MS
-    );
-    return "pip install --no-cache-dir -r requirements.txt";
+    isInstallingDeps = true;
+    try {
+      await runCommand(
+        "pip",
+        ["install", "--no-cache-dir", "-r", "requirements.txt"],
+        botDir,
+        process.env,
+        INSTALL_TIMEOUT_MS
+      );
+      return "pip install --no-cache-dir -r requirements.txt";
+    } finally {
+      isInstallingDeps = false;
+    }
   }
 
   return "none";
@@ -365,10 +412,77 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
   };
 }
 
+// Clears leftover /tmp upload zips, stopped bot folders, and bot ./tmp files every 2 seconds
+async function clearStorageEvery2Seconds() {
+  if (isCleaningStorage || isInstallingDeps) return;
+  isCleaningStorage = true;
+
+  let workerRemoved = 0;
+
+  try {
+    await fsp.mkdir(WORK_ROOT, { recursive: true });
+
+    // 1. Clean stale upload zip files in /tmp
+    const tmpEntries = await fsp.readdir("/tmp", { withFileTypes: true });
+    for (const entry of tmpEntries) {
+      if (entry.isFile() && entry.name.startsWith("upload-") && entry.name.endsWith(".zip")) {
+        await fsp.rm(path.join("/tmp", entry.name), { force: true });
+        workerRemoved += 1;
+      }
+    }
+
+    // 2. Clean bot folders in WORK_ROOT that are not currently running
+    const activeServerIds = new Set(runningBots.keys());
+    const botDirs = await fsp.readdir(WORK_ROOT, { withFileTypes: true });
+    for (const dir of botDirs) {
+      if (!activeServerIds.has(dir.name)) {
+        await fsp.rm(path.join(WORK_ROOT, dir.name), { recursive: true, force: true });
+        workerRemoved += 1;
+      }
+    }
+
+    if (workerRemoved > 0) {
+      console.log(
+        `[worker] [info] 2s cleanup removed ${workerRemoved} stale worker item(s). Free RAM: ${Math.floor(
+          os.freemem() / (1024 * 1024)
+        )}MB`
+      );
+    }
+
+    // 3. Clean ./tmp inside each running bot directory independently
+    for (const [serverId, botEntry] of runningBots.entries()) {
+      let botRemoved = 0;
+      const botTmp = path.join(botEntry.botDir, "tmp");
+      if (fs.existsSync(botTmp)) {
+        const inner = await fsp.readdir(botTmp);
+        for (const item of inner) {
+          await fsp.rm(path.join(botTmp, item), { recursive: true, force: true });
+          botRemoved += 1;
+        }
+      }
+      if (botRemoved > 0) {
+        await appendLog(
+          serverId,
+          "info",
+          `2s cleanup removed ${botRemoved} item(s) from tmp. Free RAM: ${Math.floor(
+            os.freemem() / (1024 * 1024)
+          )}MB`,
+          botEntry.userId
+        );
+      }
+    }
+  } catch (err) {
+    console.error(`[worker] [error] 2s storage cleanup failed: ${err.message}`);
+  } finally {
+    isCleaningStorage = false;
+  }
+}
+
 app.get("/health", (req, res) => {
   res.status(200).json({
     ok: true,
     supabaseConnected: Boolean(supabase),
+    cleanupIntervalMs: CLEANUP_INTERVAL_MS,
     uptimeSeconds: Math.floor(process.uptime()),
     freeMemoryMb: Math.floor(os.freemem() / (1024 * 1024)),
     activeBots: Array.from(runningBots.keys())
@@ -538,7 +652,10 @@ app.post("/api/stop", authenticate, async (req, res) => {
   return res.status(200).json({ stopped: true, serverId: safeId });
 });
 
+clearStorageEvery2Seconds();
+setInterval(clearStorageEvery2Seconds, CLEANUP_INTERVAL_MS);
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
 });
-    
+  
