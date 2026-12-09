@@ -1,12 +1,13 @@
 {
   "name": "Matthew-bot-hosting",
   "version": "1.0.0",
-  "description": "Worker API for cloning GitHub repos or downloading ZIP archives",
+  "description": "Worker API for cloning GitHub repos or extracting ZIP archives",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "adm-zip": "^0.5.16",
     "express": "^4.21.2"
   }
 }
