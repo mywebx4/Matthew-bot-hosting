@@ -29,11 +29,20 @@ const LOG_SECRET = process.env.LOG_SECRET || "";
 const runningBots = new Map();
 let isCleaningStorage = false;
 let isInstallingDeps = false;
+let isShuttingDown = false;
 
 const supabase =
   process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY
     ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY)
     : null;
+
+process.on("uncaughtException", (err) => {
+  console.error("[worker] [fatal] uncaughtException:", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[worker] [fatal] unhandledRejection:", reason);
+});
 
 async function forwardLogToLovable(serverId, level, message, userId = null) {
   if (!LOVABLE_LOG_URL || typeof fetch !== "function") return;
@@ -81,7 +90,9 @@ async function appendLog(serverId, level, text, userId = null) {
   console.log(`[${serverId}] [${level}] ${clean}`);
 
   const boundedMessage = clean.slice(0, 4000);
-  await forwardLogToLovable(serverId, level, boundedMessage, userId);
+  void forwardLogToLovable(serverId, level, boundedMessage, userId).catch((err) => {
+    console.error(`[${serverId}] Lovable log catch:`, err.message);
+  });
 
   if (!supabase) return;
 
@@ -99,7 +110,17 @@ async function appendLog(serverId, level, text, userId = null) {
     row.user_id = userId;
   }
 
-  await supabase.from("bot_logs").insert(row);
+  void supabase
+    .from("bot_logs")
+    .insert(row)
+    .then(({ error }) => {
+      if (error) {
+        console.error(`[${serverId}] Supabase bot_logs insert error:`, error.message);
+      }
+    })
+    .catch((err) => {
+      console.error(`[${serverId}] Supabase bot_logs exception:`, err.message);
+    });
 }
 
 function authenticate(req, res, next) {
@@ -280,12 +301,32 @@ function computeBotHeapMb(requestedHeapMb) {
   return Math.max(MIN_BOT_HEAP_MB, Math.min(desiredCap, sharePerBotMb, totalShareMb));
 }
 
+function stopBotEntry(serverId) {
+  const entry = runningBots.get(serverId);
+  if (!entry) return null;
+  entry.manualStop = true;
+  if (entry.restartTimer) {
+    clearTimeout(entry.restartTimer);
+    entry.restartTimer = null;
+  }
+  const proc = entry.process;
+  if (proc && !proc.killed && proc.exitCode === null) {
+    proc.kill("SIGTERM");
+    const killTimer = setTimeout(() => {
+      if (!proc.killed && proc.exitCode === null) proc.kill("SIGKILL");
+    }, 3000);
+    killTimer.unref();
+  }
+  runningBots.delete(serverId);
+  return entry;
+}
+
 function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
   const userId = options.userId || null;
-  const existing = runningBots.get(serverId);
-  if (existing && existing.process && !existing.process.killed) {
-    existing.manualStop = true;
-    existing.process.kill("SIGTERM");
+  const previous = runningBots.get(serverId);
+  const previousRestarts = previous ? previous.restarts : 0;
+  if (previous) {
+    stopBotEntry(serverId);
   }
 
   let cmd = "node";
@@ -334,10 +375,15 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
     heapMb,
     autoRestart: options.autoRestart === undefined ? true : Boolean(options.autoRestart),
     manualStop: false,
-    restarts: existing ? existing.restarts : 0,
+    restarts: previousRestarts,
+    restartTimer: null,
     process: child,
     stdin: child.stdin
   };
+
+  child.on("error", (err) => {
+    appendLog(serverId, "error", `Failed to spawn process: ${err.message}`, userId);
+  });
 
   child.stdout.on("data", (data) => {
     appendLog(serverId, "info", data.toString(), userId);
@@ -359,9 +405,9 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
     const current = runningBots.get(serverId);
     if (!current || current.process !== child) return;
 
-    if (current.manualStop) {
+    if (current.manualStop || isShuttingDown) {
       runningBots.delete(serverId);
-      updateBotStatus(serverId, "stopped");
+      if (!isShuttingDown) updateBotStatus(serverId, "stopped");
       return;
     }
 
@@ -388,9 +434,10 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
         `Auto-restarting in ${backoffMs}ms (attempt #${current.restarts})...`,
         userId
       );
-      setTimeout(() => {
+      current.restartTimer = setTimeout(() => {
+        current.restartTimer = null;
         const latest = runningBots.get(serverId);
-        if (!latest || latest.manualStop) return;
+        if (!latest || latest.manualStop || isShuttingDown) return;
         lastStartTime = Date.now();
         startBotProcess(serverId, botDir, startCommand, sessionId, {
           heapMb: options.heapMb,
@@ -414,7 +461,7 @@ function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}
 
 // Clears leftover /tmp upload zips, stopped bot folders, and bot ./tmp files every 2 seconds
 async function clearStorageEvery2Seconds() {
-  if (isCleaningStorage || isInstallingDeps) return;
+  if (isCleaningStorage || isInstallingDeps || isShuttingDown) return;
   isCleaningStorage = true;
 
   let workerRemoved = 0;
@@ -489,6 +536,24 @@ app.get("/health", (req, res) => {
   });
 });
 
+app.get("/api/bots", authenticate, (req, res) => {
+  const bots = Array.from(runningBots.values()).map((entry) => ({
+    serverId: entry.serverId,
+    userId: entry.userId,
+    pid: entry.process?.pid || null,
+    startCommand: entry.startCommand,
+    heapMb: entry.heapMb,
+    restarts: entry.restarts,
+    autoRestart: entry.autoRestart
+  }));
+  res.status(200).json({
+    ok: true,
+    count: bots.length,
+    freeMemoryMb: Math.floor(os.freemem() / (1024 * 1024)),
+    bots
+  });
+});
+
 app.post("/api/deploy", authenticate, async (req, res) => {
   const {
     serverId,
@@ -521,11 +586,7 @@ app.post("/api/deploy", authenticate, async (req, res) => {
       resolvedUserId
     );
 
-    const existing = runningBots.get(safeId);
-    if (existing && existing.process && !existing.process.killed) {
-      existing.manualStop = true;
-      existing.process.kill("SIGTERM");
-    }
+    stopBotEntry(safeId);
 
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.mkdirSync(targetDir, { recursive: true });
@@ -615,47 +676,4 @@ app.post("/api/input", authenticate, async (req, res) => {
       .json({ error: `Bot ${safeId} is not running or stdin is closed` });
   }
 
-  const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
-  stdin.write(payload, "utf8", async (err) => {
-    if (err) {
-      return res
-        .status(500)
-        .json({ error: `Failed to write stdin: ${err.message}` });
-    }
-    await appendLog(
-      safeId,
-      "info",
-      `[input] ${rawInput.replace(/\r?\n$/, "")}`,
-      entry.userId
-    );
-    return res.status(200).json({ ok: true, serverId: safeId });
-  });
-});
-
-app.post("/api/stop", authenticate, async (req, res) => {
-  const { serverId } = req.body || {};
-  if (!serverId) return res.status(400).json({ error: "serverId is required" });
-
-  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const entry = runningBots.get(safeId);
-  const userId = entry?.userId || null;
-
-  if (entry) {
-    entry.manualStop = true;
-    if (entry.process && !entry.process.killed) {
-      entry.process.kill("SIGTERM");
-    }
-    runningBots.delete(safeId);
-  }
-  await updateBotStatus(safeId, "stopped");
-  await appendLog(safeId, "info", "Bot stopped manually.", userId);
-  return res.status(200).json({ stopped: true, serverId: safeId });
-});
-
-clearStorageEvery2Seconds();
-setInterval(clearStorageEvery2Seconds, CLEANUP_INTERVAL_MS);
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Worker listening on port ${PORT}`);
-});
-  
+  const payload = rawInput.endsWith("\n") ? rawInput : `${rawInp
