@@ -205,10 +205,13 @@ async function installDependencies(serverId, botDir, userId = null) {
     isInstallingDeps = true;
     try {
       await runCommand("npm", args, botDir, npmEnv, INSTALL_TIMEOUT_MS);
-      try { fs.rmSync(npmTmpDir, { recursive: true, force: true }); } catch (_) {}
       return "npm install --omit=dev --omit=optional --no-audit --no-fund";
     } finally {
       isInstallingDeps = false;
+      // Immediately wipe npm cache & temp directories to free 300-600 MB:
+      try { fs.rmSync(npmTmpDir, { recursive: true, force: true }); } catch (_) {}
+      try { fs.rmSync(npmCacheDir, { recursive: true, force: true }); } catch (_) {}
+      try { fs.rmSync(path.join(os.homedir(), ".npm"), { recursive: true, force: true }); } catch (_) {}
     }
   }
 
@@ -233,7 +236,7 @@ function injectSessionId(botDir, sessionId) {
   const cleanedEnv = existingEnv.replace(/^SESSION_ID=.*$/gm, "").trim();
   const updatedEnv = `${cleanedEnv}\nSESSION_ID=${cleanSession}\n`.trimStart();
   fs.writeFileSync(envPath, updatedEnv, "utf8");
-      }
+  }
 function computeBotHeapMb(requestedHeapMb) {
   const desiredCap = Math.max(MIN_BOT_HEAP_MB, Number(requestedHeapMb || DEFAULT_BOT_HEAP_MB));
   const freeOsMb = Math.floor(os.freemem() / (1024 * 1024));
@@ -478,9 +481,11 @@ app.post("/api/deploy", authenticate, async (req, res) => {
   }
 });
 
-async function handleStopAndWipe(serverId, res) {
+async function handleStopAndWipe(serverId, res, isDelete = false) {
   if (!serverId) return res.status(400).json({ error: "serverId is required" });
   const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
+  const numericId = Number(safeId);
+  const isNumeric = Number.isSafeInteger(numericId) && numericId > 0;
   const entry = runningBots.get(safeId);
   const userId = entry?.userId || null;
 
@@ -498,26 +503,50 @@ async function handleStopAndWipe(serverId, res) {
   }
 
   wipeBotStorage(safeId);
-  await updateBotStatus(safeId, "stopped");
-  await appendLog(safeId, "info", "Bot stopped and storage permanently deleted.", userId);
-  return res.status(200).json({ stopped: true, serverId: safeId, wiped: true });
+
+  if (isDelete && supabase) {
+    try {
+      let query = supabase.from("bot_servers").select("id");
+      if (isNumeric) {
+        query = query.or(`server_id.eq.${safeId},id.eq.${numericId}`);
+      } else {
+        query = query.eq("server_id", safeId);
+      }
+      const { data: row } = await query.maybeSingle();
+      if (row) {
+        await supabase.from("bot_logs").delete().eq("bot_server_id", row.id);
+        await supabase.from("bot_servers").delete().eq("id", row.id);
+        console.log(`[Delete] Successfully deleted bot ${safeId} and logs from Supabase.`);
+      }
+    } catch (err) {
+      console.error(`[Delete] Failed to delete from Supabase: ${err.message}`);
+    }
+  } else {
+    await updateBotStatus(safeId, "stopped");
+    await appendLog(safeId, "info", "Bot stopped and storage permanently deleted.", userId);
+  }
+
+  return res.status(200).json({ stopped: true, serverId: safeId, wiped: true, deleted: isDelete });
 }
 
 app.post("/api/stop", authenticate, (req, res) => {
   const { serverId, botId } = req.body || {};
-  return handleStopAndWipe(serverId || botId, res);
+  return handleStopAndWipe(serverId || botId, res, false);
 });
 
 app.post("/api/delete", authenticate, (req, res) => {
   const { serverId, botId } = req.body || {};
-  return handleStopAndWipe(serverId || botId, res);
+  return handleStopAndWipe(serverId || botId, res, true);
 });
 
 app.post("/", authenticate, async (req, res) => {
   const { action, serverId, botId } = req.body || {};
   const targetId = serverId || botId;
-  if (action === "stop" || action === "delete") {
-    return handleStopAndWipe(targetId, res);
+  if (action === "stop") {
+    return handleStopAndWipe(targetId, res, false);
+  }
+  if (action === "delete") {
+    return handleStopAndWipe(targetId, res, true);
   }
   return res.status(200).json({ ok: true, receivedAction: action });
 });
@@ -551,6 +580,12 @@ setInterval(() => {
         console.log(`[Storage Cleaner] Wiping orphaned bot folder: ${ent.name}`);
         fs.rmSync(path.join(WORK_ROOT, ent.name), { recursive: true, force: true });
       }
+    }
+    // Clean leftover npm caches if no bot is currently installing
+    if (!isInstallingDeps) {
+      try { fs.rmSync(path.join("/tmp", "npm-cache"), { recursive: true, force: true }); } catch (_) {}
+      try { fs.rmSync(path.join("/tmp", "npm-tmp"), { recursive: true, force: true }); } catch (_) {}
+      try { fs.rmSync(path.join(os.homedir(), ".npm"), { recursive: true, force: true }); } catch (_) {}
     }
   } catch (err) {
     console.error("[Storage Cleaner] Error:", err.message);
@@ -605,4 +640,4 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
   setTimeout(autoRestoreBotsOnStartup, 5000);
 });
-    
+      
