@@ -309,9 +309,8 @@ function computeBotHeapMb(requestedHeapMb) {
   const totalShareMb = Math.max(MIN_BOT_HEAP_MB, Math.floor((totalOsMb - WORKER_RESERVE_MB) / Math.max(1, activeCount + 1)));
 
   return Math.max(MIN_BOT_HEAP_MB, Math.min(desiredCap, sharePerBotMb, totalShareMb));
-}
-
-function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
+          }
+                 function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
   const userId = options.userId || null;
   const existing = runningBots.get(serverId);
   if (existing && existing.process && !existing.process.killed) {
@@ -575,4 +574,79 @@ app.post("/", authenticate, async (req, res) => {
   }
   if (action === "deploy") {
     const body = req.body || {};
-    c
+    const userId = body.userId || body.user_id || null;
+    try {
+      const result = await deployBotInternal({ ...body, userId });
+      return res.status(200).json(result);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+  return res.status(400).json({ error: "Unknown action" });
+});
+
+app.post("/api/input", authenticate, async (req, res) => {
+  const { serverId, input, data, command } = req.body || {};
+  const rawInput = input ?? data ?? command;
+  if (!serverId || typeof rawInput !== "string") {
+    return res.status(400).json({ error: "serverId and input string required" });
+  }
+  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
+  const entry = runningBots.get(safeId);
+  const stdin = entry?.stdin;
+  if (!entry || !stdin || stdin.destroyed || !stdin.writable) {
+    return res.status(404).json({ error: `Bot ${safeId} is not running or stdin is closed` });
+  }
+  const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
+  stdin.write(payload, "utf8", async (err) => {
+    if (err) return res.status(500).json({ error: `Failed to write stdin: ${err.message}` });
+    await appendLog(safeId, "info", `[input] ${rawInput.replace(/\r?\n$/, "")}`, entry.userId);
+    return res.status(200).json({ ok: true, serverId: safeId });
+  });
+});
+
+// ==========================================
+// 6. Boot & Auto-Restore on Restart
+// ==========================================
+
+async function autoRestoreBotsOnStartup() {
+  if (!supabase) return;
+  try {
+    console.log("[Worker Boot] Checking Supabase for previously running bots...");
+    const { data: bots, error } = await supabase
+      .from("bot_servers")
+      .select("*")
+      .eq("status", "running");
+
+    if (error || !bots || bots.length === 0) {
+      console.log("[Worker Boot] No bots need restoration.");
+      return;
+    }
+
+    console.log(`[Worker Boot] Restoring ${bots.length} running bot(s)...`);
+    for (const bot of bots) {
+      const serverId = String(bot.server_id || bot.id);
+      deployBotInternal({
+        serverId,
+        userId: bot.user_id,
+        sourceType: bot.source_type,
+        repoUrl: bot.repo_url,
+        zipUrl: bot.zip_url,
+        startCommand: bot.start_command,
+        sessionId: bot.session_id,
+        autoRestart: bot.auto_restart
+      }).catch((e) => {
+        console.error(`[Worker Boot] Failed to restore bot ${serverId}:`, e.message);
+      });
+    }
+  } catch (err) {
+    console.error("[Worker Boot] Auto-restore error:", err.message);
+  }
+}
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Worker listening on port ${PORT}`);
+  // Start restoring bots in the background without blocking server startup
+  autoRestoreBotsOnStartup();
+});
+                          
