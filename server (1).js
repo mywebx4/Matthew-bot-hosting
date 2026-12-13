@@ -236,8 +236,8 @@ function injectSessionId(botDir, sessionId) {
   const cleanedEnv = existingEnv.replace(/^SESSION_ID=.*$/gm, "").trim();
   const updatedEnv = `${cleanedEnv}\nSESSION_ID=${cleanSession}\n`.trimStart();
   fs.writeFileSync(envPath, updatedEnv, "utf8");
-  }
-function computeBotHeapMb(requestedHeapMb) {
+}
+  function computeBotHeapMb(requestedHeapMb) {
   const desiredCap = Math.max(MIN_BOT_HEAP_MB, Number(requestedHeapMb || DEFAULT_BOT_HEAP_MB));
   const freeOsMb = Math.floor(os.freemem() / (1024 * 1024));
   const totalOsMb = Math.floor(os.totalmem() / (1024 * 1024));
@@ -640,4 +640,3 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(`Worker listening on port ${PORT}`);
   setTimeout(autoRestoreBotsOnStartup, 5000);
 });
-      
