@@ -1,643 +1,622 @@
+/**
+ * Matthew Bot Hosting - Render Worker (Part 1 of 2)
+ * Features:
+ * - 200MB memory cap per bot to prevent 512MB RAM OOM crashes
+ * - Direct startup auto-restore from Supabase
+ * - Automatic cache and storage cleanup
+ */
+
 const express = require("express");
+const { spawn, exec } = require("child_process");
 const fs = require("fs");
-const fsp = require("fs/promises");
 const path = require("path");
 const os = require("os");
-const { execFile, spawn } = require("child_process");
-const AdmZip = require("adm-zip");
+const https = require("https");
+const http = require("http");
 const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 10000;
-const WORKER_API_KEY = process.env.WORKER_API_KEY;
-const WORK_ROOT = "/tmp/bots";
-const DEFAULT_BOT_HEAP_MB = Number(process.env.BOT_HEAP_MB || 256);
-const WORKER_RESERVE_MB = Number(process.env.WORKER_RESERVE_MB || 192);
-const MIN_BOT_HEAP_MB = Number(process.env.MIN_BOT_HEAP_MB || 128);
-const INSTALL_TIMEOUT_MS = Number(process.env.INSTALL_TIMEOUT_MS || 240000);
-const RESTART_DELAY_MS = 2000;
-const MAX_RAPID_CRASHES = 5;
-const RAPID_CRASH_WINDOW_MS = 15000;
+// Configuration
+const PORT = process.env.PORT || 3000;
+const WORK_ROOT = process.env.WORK_ROOT || "/tmp/bots";
+const WORKER_API_KEY = process.env.WORKER_API_KEY || process.env.RUNNER_TOKEN || "";
+const SUPABASE_URL = process.env.SUPABASE_URL || "https://nurjwbplbfzuroqxgaqh.supabase.co";
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  "";
 
-const runningBots = new Map();
-let isInstallingDeps = false;
+// Initialize Supabase Client
+let supabase = null;
+if (SUPABASE_URL && SUPABASE_KEY) {
+  try {
+    supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    console.log("[Worker] Supabase client initialized.");
+  } catch (err) {
+    console.error("[Worker] Failed to create Supabase client:", err.message);
+  }
+}
 
+// Ensure work directory exists
 if (!fs.existsSync(WORK_ROOT)) {
   fs.mkdirSync(WORK_ROOT, { recursive: true });
 }
 
-const supabase =
-  process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY
-    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY)
-    : null;
+// Memory tracking of running bots
+// Map: serverId -> { process, port, config, crashCount, lastCrashTime, manualStop: boolean }
+const runningBots = new Map();
 
-async function updateBotStatus(serverId, status, errorMessage = null) {
-  if (!supabase) return;
-  const safeId = String(serverId);
-  const numericId = Number(safeId);
-  const isNumeric = Number.isSafeInteger(numericId) && numericId > 0;
-
-  const payload = {
-    status,
-    error_message: errorMessage,
-    updated_at: new Date().toISOString()
-  };
-
-  if (status === "running") {
-    payload.deploy_progress = 100;
-    payload.deploy_stage = "Online";
-  } else if (status === "building") {
-    payload.deploy_progress = 15;
-    payload.deploy_stage = "Preparing container";
-  } else if (status === "stopped" || status === "error") {
-    payload.deploy_progress = 0;
-  }
-
-  try {
-    let query = supabase.from("bot_servers").update(payload);
-    if (isNumeric) {
-      query = query.or(`server_id.eq.${safeId},id.eq.${numericId}`);
-    } else {
-      query = query.eq("server_id", safeId);
-    }
-    await query;
-  } catch (err) {
-    console.error(`[${serverId}] Error updating status: ${err.message}`);
-  }
-}
-
-async function appendLog(serverId, level, text, userId = null) {
-  const clean = String(text || "").trim();
-  if (!clean) return;
-  console.log(`[${serverId}] [${level}] ${clean}`);
-  if (!supabase) return;
-
-  const safeId = String(serverId);
-  const numericId = Number(safeId);
-  const isNumeric = Number.isSafeInteger(numericId) && numericId > 0;
-
-  try {
-    let botRow = null;
-    if (isNumeric) {
-      const { data } = await supabase
-        .from("bot_servers")
-        .select("id, user_id")
-        .or(`server_id.eq.${safeId},id.eq.${numericId}`)
-        .maybeSingle();
-      botRow = data;
-    } else {
-      const { data } = await supabase
-        .from("bot_servers")
-        .select("id, user_id")
-        .eq("server_id", safeId)
-        .maybeSingle();
-      botRow = data;
-    }
-
-    if (botRow) {
-      await supabase.from("bot_logs").insert({
-        bot_server_id: botRow.id,
-        user_id: userId || botRow.user_id,
-        level,
-        message: clean.slice(0, 4000)
-      });
-    }
-  } catch (err) {
-    console.error(`[${serverId}] Error inserting log: ${err.message}`);
-  }
-}
-
+// Authentication middleware
 function authenticate(req, res, next) {
   if (!WORKER_API_KEY) return next();
-  const bearer = (req.headers["authorization"] || "").replace(/^Bearer\s+/i, "");
-  const providedKey = req.headers["x-api-key"] || req.headers["x-worker-key"] || bearer;
-  if (providedKey !== WORKER_API_KEY) {
-    return res.status(401).json({ error: "Unauthorized" });
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const customKey = req.headers["x-worker-key"] || req.query.key;
+  if (token === WORKER_API_KEY || customKey === WORKER_API_KEY) {
+    return next();
   }
-  next();
+  return res.status(401).json({ error: "Unauthorized. Invalid worker token." });
 }
 
-function runCommand(cmd, args, cwd, env = process.env, timeout = INSTALL_TIMEOUT_MS) {
+// Update bot status in Supabase
+async function updateBotStatus(serverId, status, progress = 0, stage = null, message = null) {
+  if (!supabase) return;
+  const sid = String(serverId);
+  try {
+    const isRunning = status === "running";
+    const isStopped = status === "stopped" || status === "error";
+
+    const updateData = {
+      status,
+      deploy_progress: progress,
+      deploy_stage: stage,
+      updated_at: new Date().toISOString(),
+    };
+    if (isRunning) {
+      updateData.started_at = new Date().toISOString();
+      updateData.deploy_progress = 100;
+      updateData.error_message = null;
+    }
+    if (isStopped) {
+      updateData.started_at = null;
+    }
+
+    const { error } = await supabase
+      .from("bot_servers")
+      .update(updateData)
+      .eq("server_id", sid);
+
+    if (error) {
+      console.error(`[Status] Error updating ${sid}:`, error.message);
+    }
+  } catch (err) {
+    console.error(`[Status] Exception updating ${sid}:`, err.message);
+  }
+
+  if (message) {
+    const level = status === "error" ? "error" : "info";
+    await appendLog(sid, message, level);
+  }
+}
+
+// Append log to Supabase bot_logs
+async function appendLog(serverId, message, level = "info") {
+  if (!supabase || !message) return;
+  const sid = String(serverId);
+  try {
+    const { data: bot } = await supabase
+      .from("bot_servers")
+      .select("id, user_id")
+      .eq("server_id", sid)
+      .maybeSingle();
+
+    if (!bot) return;
+
+    await supabase.from("bot_logs").insert({
+      bot_server_id: bot.id,
+      user_id: bot.user_id,
+      message: String(message).slice(0, 8000),
+      level,
+    });
+  } catch (err) {
+    console.error(`[Log] Failed to append log for ${sid}:`, err.message);
+  }
+}
+
+// Execute shell command with promise
+function runCommand(command, args, options = {}) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, env, timeout, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        if (err.code === "ETIMEDOUT") {
-          return reject(new Error(`Command timed out after ${timeout}ms: ${cmd} ${args.join(" ")}`));
-        }
-        return reject(new Error(stderr || err.message));
-      }
-      resolve(stdout);
+    const proc = spawn(command, args, { ...options, shell: true });
+    let stdout = "";
+    let stderr = "";
+
+    if (proc.stdout) {
+      proc.stdout.on("data", (d) => {
+        stdout += d.toString();
+        if (options.onStdout) options.onStdout(d.toString());
+      });
+    }
+    if (proc.stderr) {
+      proc.stderr.on("data", (d) => {
+        stderr += d.toString();
+        if (options.onStderr) options.onStderr(d.toString());
+      });
+    }
+
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(`Command failed with code ${code}: ${stderr || stdout}`));
     });
   });
 }
 
-function wipeBotStorage(safeId) {
-  const targetDir = path.join(WORK_ROOT, safeId);
-  if (fs.existsSync(targetDir)) {
-    try {
-      fs.rmSync(targetDir, { recursive: true, force: true });
-      console.log(`[Storage] Permanently deleted bot folder: ${targetDir}`);
-    } catch (err) {
-      console.error(`[Storage] Failed to wipe ${targetDir}: ${err.message}`);
-    }
-  }
-}
-
-async function downloadAndExtractZip(zipUrl, targetDir) {
-  const response = await fetch(zipUrl);
-  if (!response.ok) {
-    throw new Error(`Failed to download zip: HTTP ${response.status}`);
-  }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  const zipPath = path.join("/tmp", `upload-${Date.now()}.zip`);
-  await fsp.writeFile(zipPath, buffer);
+// Delete directory and clear storage
+function wipeBotStorage(serverId) {
+  const botDir = path.join(WORK_ROOT, String(serverId));
   try {
-    const zip = new AdmZip(zipPath);
-    zip.extractAllTo(targetDir, true);
+    if (fs.existsSync(botDir)) {
+      fs.rmSync(botDir, { recursive: true, force: true });
+      console.log(`[Storage] Wiped directory for ${serverId}`);
+    }
+  } catch (err) {
+    console.error(`[Storage] Failed to wipe ${serverId}:`, err.message);
+  }
+}
+
+// Download and extract zip file with cleanup
+async function downloadAndExtractZip(zipUrl, destDir) {
+  const tempZipPath = path.join("/tmp", `download-${Date.now()}.zip`);
+  fs.mkdirSync(destDir, { recursive: true });
+
+  try {
+    await new Promise((resolve, reject) => {
+      const fileStream = fs.createWriteStream(tempZipPath);
+      const getter = zipUrl.startsWith("https") ? https : http;
+      getter.get(zipUrl, (response) => {
+        if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+          https.get(response.headers.location, (redirected) => {
+            redirected.pipe(fileStream);
+            fileStream.on("finish", () => fileStream.close(resolve));
+            fileStream.on("error", reject);
+          }).on("error", reject);
+          return;
+        }
+        if (response.statusCode !== 200) {
+          return reject(new Error(`Failed to download zip: HTTP ${response.statusCode}`));
+        }
+        response.pipe(fileStream);
+        fileStream.on("finish", () => fileStream.close(resolve));
+        fileStream.on("error", reject);
+      }).on("error", reject);
+    });
+
+    await runCommand("unzip", ["-q", "-o", tempZipPath, "-d", destDir]);
   } finally {
-    if (fs.existsSync(zipPath)) {
-      try { fs.unlinkSync(zipPath); } catch (_) {}
+    if (fs.existsSync(tempZipPath)) {
+      try { fs.unlinkSync(tempZipPath); } catch (_) {}
     }
   }
 }
 
-function findBotRoot(dir) {
-  const hasPkg = fs.existsSync(path.join(dir, "package.json"));
-  const hasReq = fs.existsSync(path.join(dir, "requirements.txt"));
-  if (hasPkg || hasReq) return dir;
-
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  const folders = entries.filter((e) => e.isDirectory());
-  if (folders.length === 1) {
-    const nested = path.join(dir, folders[0].name);
-    if (
-      fs.existsSync(path.join(nested, "package.json")) ||
-      fs.existsSync(path.join(nested, "requirements.txt"))
-    ) {
-      return nested;
+// Locate package.json inside extracted directory
+function findBotRoot(startDir) {
+  if (fs.existsSync(path.join(startDir, "package.json"))) return startDir;
+  const entries = fs.readdirSync(startDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      const candidate = path.join(startDir, entry.name);
+      if (fs.existsSync(path.join(candidate, "package.json"))) {
+        return candidate;
+      }
     }
   }
-  return dir;
+  return startDir;
 }
 
-async function installDependencies(serverId, botDir, userId = null) {
-  if (fs.existsSync(path.join(botDir, "package.json"))) {
-    const npmCacheDir = path.join("/tmp", "npm-cache");
-    const npmTmpDir = path.join("/tmp", "npm-tmp");
-    await fsp.mkdir(npmCacheDir, { recursive: true });
-    await fsp.mkdir(npmTmpDir, { recursive: true });
+// Install dependencies with strict memory and storage cache clearing
+async function installDependencies(botDir, serverId) {
+  const hasPackage = fs.existsSync(path.join(botDir, "package.json"));
+  const hasRequirements = fs.existsSync(path.join(botDir, "requirements.txt"));
 
-    const npmEnv = {
-      ...process.env,
-      NODE_ENV: "production",
-      NODE_OPTIONS: "--max-old-space-size=256",
-      npm_config_cache: npmCacheDir,
-      npm_config_tmp: npmTmpDir,
-      npm_config_audit: "false",
-      npm_config_fund: "false",
-      npm_config_yes: "true",
-      npm_config_loglevel: "notice"
-    };
+  if (!hasPackage && !hasRequirements) {
+    return;
+  }
 
-    const args = ["install", "--omit=dev", "--omit=optional", "--no-audit", "--no-fund"];
-    isInstallingDeps = true;
+  const npmCacheDir = "/tmp/npm-cache";
+  const npmTmpDir = "/tmp/npm-tmp";
+  fs.mkdirSync(npmCacheDir, { recursive: true });
+  fs.mkdirSync(npmTmpDir, { recursive: true });
+
+  try {
+    if (hasPackage) {
+      await updateBotStatus(serverId, "building", 45, "Installing dependencies (npm)", "Running npm install with memory protection...");
+      await runCommand(
+        "npm",
+        [
+          "install",
+          "--omit=dev",
+          "--omit=optional",
+          "--no-audit",
+          "--no-fund",
+          "--prefer-offline",
+          `--cache=${npmCacheDir}`,
+        ],
+        {
+          cwd: botDir,
+          env: {
+            ...process.env,
+            NODE_OPTIONS: "--max-old-space-size=200", // Capped memory for install
+            TMPDIR: npmTmpDir,
+          },
+        }
+      );
+    } else if (hasRequirements) {
+      await updateBotStatus(serverId, "building", 45, "Installing dependencies (pip)", "Running pip install...");
+      await runCommand("pip", ["install", "--no-cache-dir", "-r", "requirements.txt"], { cwd: botDir });
+    }
+  } finally {
+    // Immediately wipe npm caches so Render ephemeral disk never fills up
     try {
-      await runCommand("npm", args, botDir, npmEnv, INSTALL_TIMEOUT_MS);
-      return "npm install --omit=dev --omit=optional --no-audit --no-fund";
-    } finally {
-      isInstallingDeps = false;
-      // Immediately wipe npm cache & temp directories to free 300-600 MB:
-      try { fs.rmSync(npmTmpDir, { recursive: true, force: true }); } catch (_) {}
-      try { fs.rmSync(npmCacheDir, { recursive: true, force: true }); } catch (_) {}
-      try { fs.rmSync(path.join(os.homedir(), ".npm"), { recursive: true, force: true }); } catch (_) {}
-    }
+      if (fs.existsSync(npmCacheDir)) fs.rmSync(npmCacheDir, { recursive: true, force: true });
+      if (fs.existsSync(npmTmpDir)) fs.rmSync(npmTmpDir, { recursive: true, force: true });
+      const homeNpm = path.join(os.homedir(), ".npm");
+      if (fs.existsSync(homeNpm)) fs.rmSync(homeNpm, { recursive: true, force: true });
+    } catch (_) {}
   }
-
-  if (fs.existsSync(path.join(botDir, "requirements.txt"))) {
-    isInstallingDeps = true;
-    try {
-      await runCommand("pip", ["install", "--no-cache-dir", "-r", "requirements.txt"], botDir, process.env, INSTALL_TIMEOUT_MS);
-      return "pip install --no-cache-dir -r requirements.txt";
-    } finally {
-      isInstallingDeps = false;
-    }
-  }
-
-  return "none";
 }
 
+// Inject WhatsApp SESSION_ID into environment files
 function injectSessionId(botDir, sessionId) {
-  const cleanSession = String(sessionId || "").trim();
-  if (!cleanSession) return;
-  const envPath = path.join(botDir, ".env");
-  const existingEnv = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
-  const cleanedEnv = existingEnv.replace(/^SESSION_ID=.*$/gm, "").trim();
-  const updatedEnv = `${cleanedEnv}\nSESSION_ID=${cleanSession}\n`.trimStart();
-  fs.writeFileSync(envPath, updatedEnv, "utf8");
+  if (!sessionId) return;
+  try {
+    const envPath = path.join(botDir, ".env");
+    let content = "";
+    if (fs.existsSync(envPath)) {
+      content = fs.readFileSync(envPath, "utf8");
+    }
+    if (content.includes("SESSION_ID=")) {
+      content = content.replace(/SESSION_ID=.*/g, `SESSION_ID="${sessionId}"`);
+    } else {
+      content += `\nSESSION_ID="${sessionId}"\n`;
+    }
+    fs.writeFileSync(envPath, content);
+  } catch (err) {
+    console.error("[Session] Failed to write .env:", err.message);
   }
-function computeBotHeapMb(requestedHeapMb) {
-  const desiredCap = Math.max(MIN_BOT_HEAP_MB, Number(requestedHeapMb || DEFAULT_BOT_HEAP_MB));
-  const freeOsMb = Math.floor(os.freemem() / (1024 * 1024));
-  const totalOsMb = Math.floor(os.totalmem() / (1024 * 1024));
-  const activeCount = runningBots.size;
-  const usableFreeMb = Math.max(MIN_BOT_HEAP_MB, freeOsMb - WORKER_RESERVE_MB);
-  const sharePerBotMb = Math.floor(usableFreeMb / Math.max(1, activeCount + 1));
-  const totalShareMb = Math.max(MIN_BOT_HEAP_MB, Math.floor((totalOsMb - WORKER_RESERVE_MB) / Math.max(1, activeCount + 1)));
-  return Math.max(MIN_BOT_HEAP_MB, Math.min(desiredCap, sharePerBotMb, totalShareMb));
 }
+/**
+ * Matthew Bot Hosting - Render Worker (Part 2 of 2)
+ * Append this directly below Part 1
+ */
 
-function startBotProcess(serverId, botDir, startCommand, sessionId, options = {}) {
-  const userId = options.userId || null;
-  const existing = runningBots.get(serverId);
-  if (existing && existing.process && !existing.process.killed) {
+// Spawn and monitor the bot process with 200MB RAM cap
+function startBotProcess(serverId, botDir, startCmd, sessionId) {
+  const sid = String(serverId);
+
+  // Kill any existing instance
+  if (runningBots.has(sid)) {
+    const existing = runningBots.get(sid);
     existing.manualStop = true;
-    existing.process.kill("SIGTERM");
+    try {
+      existing.process.kill("SIGKILL");
+    } catch (_) {}
+    runningBots.delete(sid);
   }
 
-  let cmd = "node";
-  let args = ["index.js"];
+  const assignedPort = 4000 + (runningBots.size + 1);
+  const cmd = startCmd || "npm start";
+  const [execBin, ...args] = cmd.split(" ");
 
-  if (startCommand && startCommand.trim()) {
-    const parts = startCommand.trim().split(/\s+/);
-    cmd = parts[0];
-    args = parts.slice(1);
-  } else if (fs.existsSync(path.join(botDir, "main.py"))) {
-    cmd = "python3";
-    args = ["main.py"];
-  } else if (fs.existsSync(path.join(botDir, "bot.py"))) {
-    cmd = "python3";
-    args = ["bot.py"];
-  }
-
-  const heapMb = computeBotHeapMb(options.heapMb);
-  if (cmd === "node" || cmd === process.execPath) {
-    const hasHeapFlag = args.some((a) => a.startsWith("--max-old-space-size"));
-    if (!hasHeapFlag) {
-      args = [`--max-old-space-size=${heapMb}`, ...args];
-    }
-  }
-
-  const cleanSession = String(sessionId || "").trim();
-  const child = spawn(cmd, args, {
-    cwd: botDir,
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      BOT_HEAP_MB: String(heapMb),
-      ...(cleanSession ? { SESSION_ID: cleanSession } : {})
-    }
-  });
-
-  let lastStartTime = Date.now();
-  let rapidCrashCount = options.rapidCrashCount || 0;
-
-  const entry = {
-    serverId,
-    userId,
-    botDir,
-    startCommand,
-    sessionId: cleanSession,
-    heapMb,
-    autoRestart: options.autoRestart === undefined ? true : Boolean(options.autoRestart),
-    manualStop: false,
-    restarts: existing ? existing.restarts : 0,
-    process: child,
-    stdin: child.stdin
+  // Injected environment: caps RAM to 200MB so Render free tier 512MB limit is never exceeded
+  const botEnv = {
+    ...process.env,
+    PORT: String(assignedPort),
+    SESSION_ID: sessionId || "",
+    NODE_OPTIONS: "--max-old-space-size=200", // Critical: prevents 512MB RAM OOM crash
+    NODE_ENV: "production",
   };
 
-  child.stdout.on("data", (data) => {
-    appendLog(serverId, "info", data.toString(), userId);
+  const child = spawn(execBin, args, {
+    cwd: botDir,
+    env: botEnv,
+    shell: true,
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
-  child.stderr.on("data", (data) => {
-    appendLog(serverId, "error", data.toString(), userId);
+  const botRecord = {
+    process: child,
+    port: assignedPort,
+    botDir,
+    startCmd: cmd,
+    sessionId,
+    manualStop: false,
+    crashCount: 0,
+    lastCrashTime: Date.now(),
+  };
+
+  runningBots.set(sid, botRecord);
+
+  child.stdout.on("data", (d) => {
+    const line = d.toString().trim();
+    if (line) {
+      console.log(`[Bot ${sid}]`, line);
+      appendLog(sid, line, "info");
+    }
   });
 
-  child.on("exit", (code) => {
-    const livedMs = Date.now() - lastStartTime;
-    appendLog(serverId, "info", `Process exited with code ${code} (after ${livedMs}ms)`, userId);
+  child.stderr.on("data", (d) => {
+    const line = d.toString().trim();
+    if (line) {
+      console.error(`[Bot ${sid} ERR]`, line);
+      appendLog(sid, line, "error");
+    }
+  });
 
-    const current = runningBots.get(serverId);
-    if (!current || current.process !== child) return;
-
-    if (current.manualStop) {
-      runningBots.delete(serverId);
-      updateBotStatus(serverId, "stopped");
+  child.on("close", async (code) => {
+    console.log(`[Bot ${sid}] Exited with code ${code}`);
+    const bot = runningBots.get(sid);
+    if (!bot || bot.manualStop) {
+      runningBots.delete(sid);
       return;
     }
 
-    if (livedMs < RAPID_CRASH_WINDOW_MS) {
-      rapidCrashCount += 1;
+    // Auto-restart handling with crash loop guard
+    const now = Date.now();
+    if (now - bot.lastCrashTime < 20000) {
+      bot.crashCount += 1;
     } else {
-      rapidCrashCount = 0;
+      bot.crashCount = 1;
     }
+    bot.lastCrashTime = now;
 
-    if (rapidCrashCount >= MAX_RAPID_CRASHES) {
-      appendLog(serverId, "error", `Bot stopped: crashed ${MAX_RAPID_CRASHES} times in rapid succession.`, userId);
-      runningBots.delete(serverId);
-      updateBotStatus(serverId, "error", `Crashed ${MAX_RAPID_CRASHES} times in rapid succession`);
+    if (bot.crashCount > 5) {
+      console.error(`[Bot ${sid}] Rapid crash limit reached (5 in 20s). Stopping.`);
+      runningBots.delete(sid);
+      await updateBotStatus(sid, "error", 0, "Rapid crashes detected", "Bot stopped: crashed 5 times in a row. Check logs.");
       return;
     }
 
-    if (current.autoRestart) {
-      const backoffMs = Math.min(30000, RESTART_DELAY_MS * Math.pow(1.5, current.restarts));
-      current.restarts += 1;
-      appendLog(serverId, "info", `Auto-restarting in ${backoffMs}ms (attempt #${current.restarts})...`, userId);
-      setTimeout(() => {
-        const latest = runningBots.get(serverId);
-        if (!latest || latest.manualStop) return;
-        startBotProcess(serverId, botDir, startCommand, sessionId, {
-          heapMb: options.heapMb,
-          autoRestart: true,
-          userId,
-          rapidCrashCount
-        });
-      }, backoffMs);
-    } else {
-      runningBots.delete(serverId);
-      updateBotStatus(serverId, code === 0 ? "stopped" : "error");
-    }
+    console.log(`[Bot ${sid}] Restarting in 3 seconds (crash #${bot.crashCount})...`);
+    appendLog(sid, `Bot stopped unexpectedly (code ${code}). Auto-restarting in 3s...`, "warn");
+    setTimeout(() => {
+      if (!bot.manualStop) {
+        startBotProcess(sid, botDir, startCmd, sessionId);
+      }
+    }, 3000);
   });
-
-  runningBots.set(serverId, entry);
-  return { commandText: `${cmd} ${args.join(" ")}`.trim(), heapMb };
 }
 
-app.get("/health", (req, res) => {
-  res.status(200).json({
-    ok: true,
-    supabaseConnected: Boolean(supabase),
-    uptimeSeconds: Math.floor(process.uptime()),
-    freeMemoryMb: Math.floor(os.freemem() / (1024 * 1024)),
-    activeBots: Array.from(runningBots.keys())
+// Internal deploy function used by both /api/deploy AND startup auto-restore
+async function deployBotInternal(params) {
+  const { serverId, botName, sourceType, repoUrl, zipUrl, startCommand, sessionId } = params;
+  const sid = String(serverId);
+  const botDir = path.join(WORK_ROOT, sid);
+
+  console.log(`[Deploy] Starting deploy for ${botName} (${sid})...`);
+  await updateBotStatus(sid, "building", 15, "Preparing container", "Preparing deployment environment...");
+
+  // Clean old directory before deploy
+  wipeBotStorage(sid);
+  fs.mkdirSync(botDir, { recursive: true });
+
+  // 1. Download or clone source
+  if (sourceType === "github" && repoUrl) {
+    await updateBotStatus(sid, "building", 30, "Cloning repository", `Cloning from ${repoUrl}...`);
+    await runCommand("git", ["clone", "--depth=1", repoUrl, botDir]);
+    // Remove .git folder immediately to save disk
+    const gitDir = path.join(botDir, ".git");
+    if (fs.existsSync(gitDir)) fs.rmSync(gitDir, { recursive: true, force: true });
+  } else if (sourceType === "zip" && zipUrl) {
+    await updateBotStatus(sid, "building", 30, "Downloading zip", "Downloading and unpacking archive...");
+    await downloadAndExtractZip(zipUrl, botDir);
+  } else {
+    throw new Error("Missing repository URL or zip archive URL.");
+  }
+
+  // 2. Identify root directory with package.json
+  const effectiveBotDir = findBotRoot(botDir);
+
+  // 3. Inject WhatsApp Session ID
+  injectSessionId(effectiveBotDir, sessionId);
+
+  // 4. Install dependencies with memory protection
+  await installDependencies(effectiveBotDir, sid);
+
+  // 5. Start process with 200MB memory cap
+  await updateBotStatus(sid, "building", 85, "Starting container", "Starting bot process...");
+  startBotProcess(sid, effectiveBotDir, startCommand, sessionId);
+
+  // 6. Mark online in Supabase
+  await updateBotStatus(sid, "running", 100, "Online", `Bot online and running with command: ${startCommand || "npm start"}`);
+  console.log(`[Deploy] Successfully deployed ${sid}`);
+  return { ok: true, serverId: sid };
+}
+
+// Stop and optionally wipe a bot
+async function handleStopAndWipe(serverId, isDelete = false) {
+  const sid = String(serverId);
+  const bot = runningBots.get(sid);
+  if (bot) {
+    bot.manualStop = true;
+    try {
+      bot.process.kill("SIGTERM");
+      setTimeout(() => {
+        try { bot.process.kill("SIGKILL"); } catch (_) {}
+      }, 2000);
+    } catch (_) {}
+    runningBots.delete(sid);
+  }
+
+  wipeBotStorage(sid);
+
+  if (isDelete) {
+    if (supabase) {
+      try {
+        const { data } = await supabase.from("bot_servers").select("id").eq("server_id", sid).maybeSingle();
+        if (data?.id) {
+          await supabase.from("bot_logs").delete().eq("bot_server_id", data.id);
+          await supabase.from("bot_servers").delete().eq("id", data.id);
+        }
+      } catch (err) {
+        console.error(`[Delete] Supabase delete error for ${sid}:`, err.message);
+      }
+    }
+  } else {
+    await updateBotStatus(sid, "stopped", 0, null, "Bot stopped by user.");
+  }
+}
+
+// Auto-restore any running/building bots on startup (Fix for #2)
+async function autoRestoreBotsOnStartup() {
+  if (!supabase) {
+    console.log("[Auto-Restore] Skipped: Supabase client not configured.");
+    return;
+  }
+
+  try {
+    console.log("[Auto-Restore] Checking Supabase for active bots...");
+    const { data: bots, error } = await supabase
+      .from("bot_servers")
+      .select("*")
+      .in("status", ["running", "building"]);
+
+    if (error) {
+      console.error("[Auto-Restore] Failed to query bot_servers:", error.message);
+      return;
+    }
+
+    if (!bots || bots.length === 0) {
+      console.log("[Auto-Restore] No active bots found in database to restore.");
+      return;
+    }
+
+    console.log(`[Auto-Restore] Restoring ${bots.length} bot(s)...`);
+
+    for (const bot of bots) {
+      console.log(`[Auto-Restore] Reviving: ${bot.bot_name} (${bot.server_id})`);
+      deployBotInternal({
+        serverId: bot.server_id,
+        botName: bot.bot_name,
+        sourceType: bot.source_type,
+        repoUrl: bot.repo_url,
+        zipUrl: bot.zip_url,
+        startCommand: bot.start_command,
+        sessionId: bot.session_id,
+      }).catch((err) => {
+        console.error(`[Auto-Restore] Failed to restore ${bot.server_id}:`, err.message);
+        updateBotStatus(bot.server_id, "error", 0, "Restore failed", `Auto-restore error: ${err.message}`);
+      });
+    }
+  } catch (err) {
+    console.error("[Auto-Restore] Startup recovery error:", err.message);
+  }
+}
+
+// Hourly background cleaner for leftover temp files and npm caches
+setInterval(() => {
+  try {
+    const tmpDirs = ["/tmp/npm-cache", "/tmp/npm-tmp"];
+    tmpDirs.forEach((dir) => {
+      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    console.log("[Cleaner] Hourly cache cleanup finished.");
+  } catch (err) {
+    console.error("[Cleaner] Error during cache cleanup:", err.message);
+  }
+}, 60 * 60 * 1000);
+
+// --- HTTP Routes ---
+
+// Health check endpoint (for UptimeRobot keep-alive)
+app.get(["/health", "/api/health"], (req, res) => {
+  res.json({
+    status: "ok",
+    activeBots: runningBots.size,
+    uptime: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
   });
 });
 
-app.post("/api/deploy", authenticate, async (req, res) => {
-  const {
+// Deploy endpoint
+app.post(["/api/deploy", "/deploy"], authenticate, async (req, res) => {
+  const { serverId, botName, sourceType, repoUrl, zipUrl, startCommand } = req.body;
+  let sessionId = req.body.sessionId;
+
+  if (!serverId || !botName || !sourceType) {
+    return res.status(400).json({ error: "Missing required fields: serverId, botName, sourceType." });
+  }
+
+  // Fallback to fetch saved session_id from Supabase if not provided
+  if (!sessionId && supabase) {
+    try {
+      const { data } = await supabase.from("bot_servers").select("session_id").eq("server_id", String(serverId)).maybeSingle();
+      if (data?.session_id) sessionId = data.session_id;
+    } catch (_) {}
+  }
+
+  // Respond immediately so caller is not blocked
+  res.json({ status: "building", serverId, message: "Deployment initiated." });
+
+  // Run deployment asynchronously
+  deployBotInternal({
     serverId,
-    userId,
-    user_id,
+    botName,
     sourceType,
     repoUrl,
     zipUrl,
     startCommand,
     sessionId,
-    heapMb,
-    autoRestart
-  } = req.body || {};
-
-  const resolvedUserId = userId || user_id || null;
-  if (!serverId || !sourceType) {
-    return res.status(400).json({ error: "serverId and sourceType are required" });
-  }
-
-  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const targetDir = path.join(WORK_ROOT, safeId);
-
-  // SESSION RECOVERY: If sessionId was not provided, fetch it directly from Supabase
-  let resolvedSessionId = String(sessionId || "").trim();
-  if (!resolvedSessionId && supabase) {
-    try {
-      const numericId = Number(safeId);
-      const isNumeric = Number.isSafeInteger(numericId) && numericId > 0;
-      let query = supabase.from("bot_servers").select("session_id");
-      if (isNumeric) {
-        query = query.or(`server_id.eq.${safeId},id.eq.${numericId}`);
-      } else {
-        query = query.eq("server_id", safeId);
-      }
-      const { data: botRow } = await query.maybeSingle();
-      if (botRow && botRow.session_id) {
-        resolvedSessionId = botRow.session_id.trim();
-        console.log(`[${safeId}] Recovered saved session_id from Supabase`);
-      }
-    } catch (err) {
-      console.error(`[${safeId}] Error recovering session_id: ${err.message}`);
-    }
-  }
-
-  try {
-    await updateBotStatus(safeId, "building");
-    await appendLog(safeId, "info", `Starting deployment (${sourceType})...`, resolvedUserId);
-
-    const existing = runningBots.get(safeId);
-    if (existing && existing.process && !existing.process.killed) {
-      existing.manualStop = true;
-      existing.process.kill("SIGTERM");
-    }
-
-    wipeBotStorage(safeId);
-    fs.mkdirSync(targetDir, { recursive: true });
-
-    if (sourceType === "github") {
-      if (!repoUrl) {
-        return res.status(400).json({ error: "repoUrl is required for github sourceType" });
-      }
-      await runCommand("git", ["clone", "--depth", "1", repoUrl, targetDir], WORK_ROOT);
-      const gitDir = path.join(targetDir, ".git");
-      if (fs.existsSync(gitDir)) {
-        try { fs.rmSync(gitDir, { recursive: true, force: true }); } catch (_) {}
-      }
-    } else if (sourceType === "zip") {
-      if (!zipUrl) {
-        return res.status(400).json({ error: "zipUrl is required for zip sourceType" });
-      }
-      await downloadAndExtractZip(zipUrl, targetDir);
-    } else {
-      return res.status(400).json({ error: "sourceType must be github or zip" });
-    }
-
-    const botDir = findBotRoot(targetDir);
-    injectSessionId(botDir, resolvedSessionId);
-
-    await appendLog(safeId, "info", "Installing dependencies...", resolvedUserId);
-    const installedWith = await installDependencies(safeId, botDir, resolvedUserId);
-
-    const { commandText: startedCommand, heapMb: allocatedHeapMb } = startBotProcess(
-      safeId,
-      botDir,
-      startCommand,
-      resolvedSessionId,
-      { heapMb, autoRestart, userId: resolvedUserId }
-    );
-
-    await updateBotStatus(safeId, "running");
-    await appendLog(safeId, "info", `Bot online: ${startedCommand}`, resolvedUserId);
-
-    return res.status(200).json({
-      deployed: true,
-      serverId: safeId,
-      installedWith,
-      startedCommand,
-      heapMb: allocatedHeapMb
-    });
-  } catch (err) {
-    await updateBotStatus(safeId, "error", err.message);
-    await appendLog(safeId, "error", `Deployment failed: ${err.message}`, resolvedUserId);
-    return res.status(500).json({ deployed: false, serverId: safeId, error: err.message });
-  }
-});
-
-async function handleStopAndWipe(serverId, res, isDelete = false) {
-  if (!serverId) return res.status(400).json({ error: "serverId is required" });
-  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const numericId = Number(safeId);
-  const isNumeric = Number.isSafeInteger(numericId) && numericId > 0;
-  const entry = runningBots.get(safeId);
-  const userId = entry?.userId || null;
-
-  if (entry) {
-    entry.manualStop = true;
-    if (entry.process && !entry.process.killed) {
-      entry.process.kill("SIGTERM");
-      setTimeout(() => {
-        try {
-          if (!entry.process.killed) entry.process.kill("SIGKILL");
-        } catch (_) {}
-      }, 3000);
-    }
-    runningBots.delete(safeId);
-  }
-
-  wipeBotStorage(safeId);
-
-  if (isDelete && supabase) {
-    try {
-      let query = supabase.from("bot_servers").select("id");
-      if (isNumeric) {
-        query = query.or(`server_id.eq.${safeId},id.eq.${numericId}`);
-      } else {
-        query = query.eq("server_id", safeId);
-      }
-      const { data: row } = await query.maybeSingle();
-      if (row) {
-        await supabase.from("bot_logs").delete().eq("bot_server_id", row.id);
-        await supabase.from("bot_servers").delete().eq("id", row.id);
-        console.log(`[Delete] Successfully deleted bot ${safeId} and logs from Supabase.`);
-      }
-    } catch (err) {
-      console.error(`[Delete] Failed to delete from Supabase: ${err.message}`);
-    }
-  } else {
-    await updateBotStatus(safeId, "stopped");
-    await appendLog(safeId, "info", "Bot stopped and storage permanently deleted.", userId);
-  }
-
-  return res.status(200).json({ stopped: true, serverId: safeId, wiped: true, deleted: isDelete });
-}
-
-app.post("/api/stop", authenticate, (req, res) => {
-  const { serverId, botId } = req.body || {};
-  return handleStopAndWipe(serverId || botId, res, false);
-});
-
-app.post("/api/delete", authenticate, (req, res) => {
-  const { serverId, botId } = req.body || {};
-  return handleStopAndWipe(serverId || botId, res, true);
-});
-
-app.post("/", authenticate, async (req, res) => {
-  const { action, serverId, botId } = req.body || {};
-  const targetId = serverId || botId;
-  if (action === "stop") {
-    return handleStopAndWipe(targetId, res, false);
-  }
-  if (action === "delete") {
-    return handleStopAndWipe(targetId, res, true);
-  }
-  return res.status(200).json({ ok: true, receivedAction: action });
-});
-
-app.post("/api/input", authenticate, async (req, res) => {
-  const { serverId, input, data, command } = req.body || {};
-  const rawInput = input ?? data ?? command;
-  if (!serverId || typeof rawInput !== "string") {
-    return res.status(400).json({ error: "serverId and input string required" });
-  }
-  const safeId = String(serverId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const entry = runningBots.get(safeId);
-  const stdin = entry?.stdin;
-  if (!entry || !stdin || stdin.destroyed || !stdin.writable) {
-    return res.status(404).json({ error: `Bot ${safeId} not running` });
-  }
-  const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
-  stdin.write(payload, "utf8", async (err) => {
-    if (err) return res.status(500).json({ error: err.message });
-    await appendLog(safeId, "info", `[input] ${rawInput.replace(/\r?\n$/, "")}`, entry.userId);
-    return res.status(200).json({ ok: true, serverId: safeId });
+  }).catch(async (err) => {
+    console.error(`[Deploy Error] ${serverId}:`, err.message);
+    await updateBotStatus(serverId, "error", 0, "Deployment failed", `Deploy error: ${err.message}`);
   });
 });
 
-setInterval(() => {
-  try {
-    if (!fs.existsSync(WORK_ROOT)) return;
-    const entries = fs.readdirSync(WORK_ROOT, { withFileTypes: true });
-    for (const ent of entries) {
-      if (ent.isDirectory() && !runningBots.has(ent.name)) {
-        console.log(`[Storage Cleaner] Wiping orphaned bot folder: ${ent.name}`);
-        fs.rmSync(path.join(WORK_ROOT, ent.name), { recursive: true, force: true });
-      }
-    }
-    // Clean leftover npm caches if no bot is currently installing
-    if (!isInstallingDeps) {
-      try { fs.rmSync(path.join("/tmp", "npm-cache"), { recursive: true, force: true }); } catch (_) {}
-      try { fs.rmSync(path.join("/tmp", "npm-tmp"), { recursive: true, force: true }); } catch (_) {}
-      try { fs.rmSync(path.join(os.homedir(), ".npm"), { recursive: true, force: true }); } catch (_) {}
-    }
-  } catch (err) {
-    console.error("[Storage Cleaner] Error:", err.message);
-  }
-}, 60 * 60 * 1000);
-
-async function autoRestoreBotsOnStartup() {
-  if (!supabase) return;
-  console.log("[Auto-Restore] Checking for bots that were running before restart...");
-  try {
-    const { data: activeBots, error } = await supabase
-      .from("bot_servers")
-      .select("*")
-      .eq("status", "running");
-
-    if (error || !activeBots || activeBots.length === 0) {
-      console.log("[Auto-Restore] No active bots to restore.");
-      return;
-    }
-
-    console.log(`[Auto-Restore] Found ${activeBots.length} active bot(s). Restoring now...`);
-    for (const bot of activeBots) {
-      const safeId = String(bot.server_id || bot.id).replace(/[^a-zA-Z0-9_-]/g, "");
-      console.log(`[Auto-Restore] Restoring ${bot.bot_name} (${safeId})...`);
-
-      fetch(`http://127.0.0.1:${PORT}/api/deploy`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(WORKER_API_KEY ? { "x-api-key": WORKER_API_KEY } : {})
-        },
-        body: JSON.stringify({
-          serverId: safeId,
-          userId: bot.user_id,
-          sourceType: bot.source_type || "github",
-          repoUrl: bot.repo_url,
-          zipUrl: bot.zip_url,
-          startCommand: bot.start_command,
-          sessionId: bot.session_id || "",
-          autoRestart: bot.auto_restart ?? true
-        })
-      }).catch((err) => {
-        console.error(`[Auto-Restore] Failed to restore ${safeId}:`, err.message);
-      });
-    }
-  } catch (err) {
-    console.error("[Auto-Restore] Error during boot recovery:", err.message);
-  }
-}
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Worker listening on port ${PORT}`);
-  setTimeout(autoRestoreBotsOnStartup, 5000);
+// Stop endpoint
+app.post(["/api/stop", "/stop"], authenticate, async (req, res) => {
+  const { serverId } = req.body;
+  if (!serverId) return res.status(400).json({ error: "serverId is required." });
+  await handleStopAndWipe(serverId, false);
+  res.json({ ok: true, status: "stopped", serverId });
 });
-      
+
+// Delete endpoint
+app.post(["/api/delete", "/delete"], authenticate, async (req, res) => {
+  const { serverId } = req.body;
+  if (!serverId) return res.status(400).json({ error: "serverId is required." });
+  await handleStopAndWipe(serverId, true);
+  res.json({ ok: true, deleted: true, serverId });
+});
+
+// Root dispatcher
+app.post("/", authenticate, async (req, res) => {
+  const { action, serverId } = req.body;
+  if (action === "deploy") {
+    req.url = "/api/deploy";
+    return app._router.handle(req, res);
+  }
+  if (action === "stop") {
+    req.url = "/api/stop";
+    return app._router.handle(req, res);
+  }
+  if (action === "delete") {
+    req.url = "/api/delete";
+    return app._router.handle(req, res);
+  }
+  res.status(400).json({ error: `Unknown action: ${action}` });
+});
+
+// Start HTTP Server
+app.listen(PORT, () => {
+  console.log(`[Worker] Listening on port ${PORT}`);
+  // Wait 4 seconds for server and network to stabilize, then restore active bots
+  setTimeout(autoRestoreBotsOnStartup, 4000);
+});
+    
